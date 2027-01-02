@@ -140,7 +140,9 @@ const FORGED_VALUE: &str = "admin";
 
 /// The sites: `plain` (no authentication), `auth` (`forward_auth` copying
 /// `Remote-User` and `X-Forwarded-Email`), `trust` (behind another proxy
-/// that sets `X-Forwarded-User` and `X-Forwarded-Email`).
+/// that sets `X-Forwarded-User` and `X-Forwarded-Email`), `named` (as
+/// `auth`, its service naming the caller, so that it is asked before
+/// dispatch, and `X-Forwarded-User` trusted).
 fn sites(up: SocketAddr, auth: SocketAddr) -> Vec<Site> {
     let site = |name: &str| Site {
         name: name.into(),
@@ -149,18 +151,26 @@ fn sites(up: SocketAddr, auth: SocketAddr) -> Vec<Site> {
         upstreams: vec![format!("http://{up}")],
         ..Default::default()
     };
+    let forward_auth = |principal_header: Option<&str>| {
+        Some(ForwardAuth {
+            url: format!("http://{auth}/verify"),
+            principal_header: principal_header.map(str::to_string),
+            scopes_header: None,
+            copy_headers: vec!["Remote-User".into(), "X-Forwarded-Email".into()],
+            exclude_paths: vec![],
+            timeout_ms: 2000,
+        })
+    };
     vec![
         site("plain"),
         Site {
-            forward_auth: Some(ForwardAuth {
-                url: format!("http://{auth}/verify"),
-                principal_header: None,
-                scopes_header: None,
-                copy_headers: vec!["Remote-User".into(), "X-Forwarded-Email".into()],
-                exclude_paths: vec![],
-                timeout_ms: 2000,
-            }),
+            forward_auth: forward_auth(None),
             ..site("auth")
+        },
+        Site {
+            forward_auth: forward_auth(Some("Remote-User")),
+            trusted_identity_headers: vec!["X-Forwarded-User".into()],
+            ..site("named")
         },
         Site {
             trusted_identity_headers: vec!["X-Forwarded-User".into(), "x-forwarded-email".into()],
@@ -180,9 +190,11 @@ fn check(site: &str, got: &Seen, how: &str) {
     for name in forged() {
         let name = name.to_ascii_lowercase();
         let expected = match (site, name.as_str()) {
-            ("auth", "remote-user") => Some("alice"),
-            ("auth", "x-forwarded-email") => Some("alice@example.com"),
-            ("trust", "x-forwarded-user" | "x-forwarded-email") => Some(FORGED_VALUE),
+            ("auth" | "named", "remote-user") => Some("alice"),
+            ("auth" | "named", "x-forwarded-email") => Some("alice@example.com"),
+            ("trust", "x-forwarded-user" | "x-forwarded-email") | ("named", "x-forwarded-user") => {
+                Some(FORGED_VALUE)
+            }
             _ => None,
         };
         assert_eq!(
@@ -190,6 +202,23 @@ fn check(site: &str, got: &Seen, how: &str) {
             expected,
             "{name} at {site} over {how}"
         );
+    }
+}
+
+/// The authentication service was not shown the forged identity either,
+/// whenever it was asked: only what the site trusts.
+fn check_asked(asked: &Mutex<Vec<Seen>>, times: usize) {
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), times);
+    for got in asked.iter() {
+        let named = got
+            .get("x-forwarded-host")
+            .is_some_and(|h| h == "named.test");
+        for name in forged() {
+            let name = name.to_ascii_lowercase();
+            let expected = (named && name == "x-forwarded-user").then_some(FORGED_VALUE);
+            assert_eq!(got.get(&name).map(String::as_str), expected, "{got:?}");
+        }
     }
 }
 
@@ -230,7 +259,7 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
 
     // HTTP/1.1.
     let client = reqwest::Client::new();
-    for site in ["plain", "auth", "trust"] {
+    for site in ["plain", "auth", "trust", "named"] {
         let mut request = client
             .get(format!("http://{addr}/page"))
             .header("host", format!("{site}.test"))
@@ -243,13 +272,6 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
         let got: Seen = wafi_common::json::from_slice(&response.bytes().await.unwrap()).unwrap();
         check(site, &got, "HTTP/1.1");
     }
-    // The authentication service was not shown the forged identity either.
-    for got in asked.lock().unwrap().iter() {
-        for name in &forged {
-            assert!(!got.contains_key(&name.to_ascii_lowercase()), "{name}");
-        }
-    }
-
     // HTTP/2 (prior knowledge).
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http2::handshake(
@@ -259,7 +281,7 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
     .await
     .unwrap();
     tokio::spawn(connection);
-    for site in ["plain", "auth", "trust"] {
+    for site in ["plain", "auth", "trust", "named"] {
         let mut request =
             hyper::Request::get(format!("http://{site}.test/page")).header("x-custom", "kept");
         for name in &forged {
@@ -283,7 +305,7 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
     }
 
     // WebSocket upgrades.
-    for site in ["plain", "auth", "trust"] {
+    for site in ["plain", "auth", "trust", "named"] {
         let mut request =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
                 format!("ws://{addr}/ws"),
@@ -303,6 +325,8 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
         let got = upgrades.lock().unwrap().pop().unwrap();
         check(site, &got, "a WebSocket upgrade");
     }
+    // `auth` and `named`, over each of the three.
+    check_asked(&asked, 6);
 }
 
 /// An HTTP/3 client trusting `cert`.
@@ -343,8 +367,9 @@ pub(crate) async fn h3_client(
 #[tokio::test]
 async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
     use bytes::Buf;
+    let asked: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let up = upstream(Arc::default()).await;
-    let auth = auth_service(Arc::default()).await;
+    let auth = auth_service(asked.clone()).await;
     let dir = wafi_common::scratch::Scratch::dir("wafi-identity-h3");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -374,7 +399,7 @@ async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
         stopped,
     ));
     let mut h3 = h3_client(generated.cert.der().clone(), udp).await;
-    for site in ["plain", "auth", "trust"] {
+    for site in ["plain", "auth", "trust", "named"] {
         let mut request =
             http1::Request::get(format!("https://{site}.test/page")).header("x-custom", "kept");
         for name in forged() {
@@ -391,6 +416,7 @@ async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
         let got: Seen = wafi_common::json::from_slice(&body).unwrap();
         check(site, &got, "HTTP/3");
     }
+    check_asked(&asked, 2);
 }
 
 /// The trailers a client sends: every forged identity header and

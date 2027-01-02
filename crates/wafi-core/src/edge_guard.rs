@@ -16,7 +16,7 @@ use api_record::{capture_api_request_meta, consult_shared, record_post_response}
 pub(crate) use challenges::challenge_response;
 use challenges::{CHALLENGE_REQUIRED, challenge_answer, challenge_required, solve_challenge};
 pub(crate) use refusals::waf_refusal;
-use refusals::{as_grpc, refused};
+use refusals::{as_grpc, log_refused, refused};
 pub use refusals::{denial_error, denial_response};
 use reports::{client_side_https, reports_scripts, script_report, watch_scripts};
 use selector::read_selector;
@@ -1034,7 +1034,10 @@ async fn guarded_inner(
         && !crate::forward_auth::excluded(auth, req.uri().path())
     {
         ensure_request_id(&mut ctx);
+        // Shown what it would be shown at dispatch.
         let mut sent = req.headers().clone();
+        let mark = app.security.policy.load().logins.leaks().cloned();
+        crate::site_proxy::strip_client_headers(&mut sent, site, mark.as_ref());
         crate::forward_auth::strip_identity(auth, &mut sent);
         let request = (req.method(), req.uri(), &sent);
         use crate::forward_auth::Decision as Answer;
@@ -1063,7 +1066,9 @@ async fn guarded_inner(
                 } else {
                     response
                 };
-                let response = refused(
+                // The service's answer, not a refusal of the gateway's: it
+                // reaches the client as it is, as from dispatch.
+                let response = log_refused(
                     &gw.app,
                     handler,
                     &ctx,

@@ -203,14 +203,22 @@ pub(crate) fn strip_client_headers_for_dispatch(
         let wire = req.headers().clone();
         req.extensions_mut().insert(WafWireHeaders(wire));
     }
-    if extras {
-        strip_client_connection_headers(req.headers_mut());
+    strip_client_headers(req.headers_mut(), site, mark);
+}
+
+/// The headers' part of [`strip_client_headers_for_dispatch`], also for the
+/// copy a service asked before dispatch is shown.
+pub(crate) fn strip_client_headers(
+    headers: &mut HeaderMap,
+    site: &Site,
+    mark: Option<&Arc<LeakCheck>>,
+) {
+    if has_connection_extras(headers) {
+        strip_client_connection_headers(headers);
     }
-    if identity {
-        crate::identity_headers::strip_untrusted(req.headers_mut(), &site.trusted_identity_headers);
-    }
-    if let Some(mark) = marked {
-        mark.unmark(req.headers_mut());
+    crate::identity_headers::strip_untrusted(headers, &site.trusted_identity_headers);
+    if let Some(mark) = mark {
+        mark.unmark(headers);
     }
 }
 

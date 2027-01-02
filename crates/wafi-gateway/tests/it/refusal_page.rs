@@ -188,3 +188,50 @@ error_page = "{dir}/page.html"
     let (status, _, body) = get_from("own.test", addr, "/", "text/html").await;
     assert_eq!((status, body.as_str()), (502, "upstream 502"));
 }
+
+/// A `forward_auth` service's refusal is its answer, not the gateway's,
+/// also where it is asked before dispatch (`principal_header`): the site's
+/// `refusal_page` does not replace it.
+#[tokio::test]
+async fn forward_auth_refusals_reach_the_client_unchanged() {
+    wafi_gateway::install();
+    let auth = upstream("401 Unauthorized").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-refusal-forward");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("page.html"), "<h1>Refused</h1>").unwrap();
+    let text = format!(
+        r#"
+admin_token_file = "/unused"
+keys_file = "/unused"
+
+[[sites]]
+name = "asked"
+hosts = ["asked.test"]
+kind = "proxy"
+upstreams = ["http://{auth}"]
+refusal_page = "{dir}/page.html"
+forward_auth = {{ url = "http://{auth}/verify" }}
+
+[[sites]]
+name = "named"
+hosts = ["named.test"]
+kind = "proxy"
+upstreams = ["http://{auth}"]
+refusal_page = "{dir}/page.html"
+forward_auth = {{ url = "http://{auth}/verify", principal_header = "Remote-User" }}
+"#,
+        dir = dir.display(),
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let gw = build(Settings::from_config(config, KeyStore::from_entries(vec![])).unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = public_router(gw);
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+
+    for host in ["asked.test", "named.test"] {
+        let (status, _, body) = get_from(host, addr, "/", "text/html").await;
+        assert_eq!((status, body.as_str()), (401, "upstream 401"), "{host}");
+    }
+}

@@ -38,7 +38,8 @@ pub(crate) use crate::waf::WafWireHeaders;
 pub use body_checks::waf_offload;
 pub(crate) use fast::handle_fast;
 pub(crate) use headers::{
-    HOP_BY_HOP, canonical_cache_headers, strip_client_headers_for_dispatch, upstream_headers,
+    HOP_BY_HOP, canonical_cache_headers, strip_client_headers, strip_client_headers_for_dispatch,
+    upstream_headers,
 };
 pub(crate) use mirror::Mirror;
 pub(crate) use shed::check_rss_shed;

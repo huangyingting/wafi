@@ -87,9 +87,29 @@ pub(super) fn as_grpc(grpc: bool, response: Response, message: &str) -> Response
     }
 }
 
-/// Count and log a request refused before its site served it.
+/// Count and log a request refused before its site served it, and mark the
+/// response as the gateway's refusal (for the site's `refusal_page`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refused(
+    app: &App,
+    handler: Option<&dyn SiteHandler>,
+    ctx: &RequestContext,
+    req: &Request,
+    response: Response,
+    reason: &str,
+    security: Option<String>,
+    waf: Option<String>,
+    started: Option<Instant>,
+) -> Response {
+    let response = log_refused(
+        app, handler, ctx, req, response, reason, security, waf, started,
+    );
+    crate::refusal::mark(response)
+}
+
+/// [`refused`] without the mark: for an answer that is not the gateway's.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_refused(
     app: &App,
     handler: Option<&dyn SiteHandler>,
     ctx: &RequestContext,
@@ -134,5 +154,5 @@ pub(super) fn refused(
         handler.refused(&record);
     }
     app.reqlog.record(record);
-    crate::refusal::mark(response)
+    response
 }
