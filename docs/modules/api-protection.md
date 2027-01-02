@@ -406,7 +406,8 @@ on, or provenance is on, and only for JSON and NDJSON.
 
 With `response_schemas = true` (off by default) a JSON response is held to the
 schema its operation declares for its status (the exact code, then `2XX`,
-then `default`; NDJSON and statuses without a schema are not checked):
+then `default`). NDJSON that the operation declares is not checked (the
+schema describes one document, not lines), nor is a status without a schema:
 
 - the schema is validated as a request's is, so a mistyped or missing field is
   reported. A `writeOnly` property is not required in a response, and OpenAPI

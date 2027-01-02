@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use wafi_common::json::Value;
+use wafi_http_types::{HeaderMap, header};
 
 use super::contract::{ContractDeviation, DeviationKind, Operation};
 
@@ -230,6 +231,22 @@ impl Operation {
     /// Whether any status of this operation has a response schema.
     pub fn declares_response_schemas(&self) -> bool {
         !self.response_schemas.is_empty()
+    }
+
+    /// Whether an answer with `headers` is NDJSON that the operation
+    /// declares as such: its lines are not the one `application/json`
+    /// document the response schema describes.
+    pub fn answers_in_lines(&self, headers: &HeaderMap) -> bool {
+        let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+        let (Some(only), None) = (types.next(), types.next()) else {
+            return false;
+        };
+        let Ok(only) = only.to_str() else {
+            return false;
+        };
+        let essence = only.split(';').next().unwrap_or(only).trim();
+        let essence = essence.to_ascii_lowercase();
+        super::is_ndjson_content_type(&essence) && self.response_content_types.contains(&essence)
     }
 
     /// Whether a response of `status` is held to a schema.

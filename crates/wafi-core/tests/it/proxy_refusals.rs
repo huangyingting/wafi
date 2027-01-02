@@ -518,30 +518,29 @@ async fn detect_mode_passes_a_response_over_the_budget_whole() {
 /// The gateway with `api.response_schemas`, refusing violations when `block`,
 /// over an upstream answering `/ok` as declared and `/bad` with a field no
 /// schema declares.
-async fn schema_checked(block: bool) -> SocketAddr {
+async fn schema_checked(block: bool) -> (SocketAddr, Arc<App>) {
     let (up, _) = upstream(|_, path| {
-        let body = if path == "/ok" {
-            r#"{"id":1}"#
-        } else {
-            r#"{"id":1,"password_hash":"h4sh"}"#
+        let (kind, body) = match path {
+            "/ok" => ("application/json", r#"{"id":1}"#),
+            // NDJSON, declared (`/lines`) and not (`/unlisted`).
+            "/lines" | "/unlisted" => ("application/x-ndjson", "{\"id\":1}\n{\"id\":2}\n"),
+            _ => ("application/json", r#"{"id":1,"password_hash":"h4sh"}"#),
         };
-        Script::reply(response(
-            "application/json",
-            "",
-            body.len(),
-            body.as_bytes(),
-        ))
+        Script::reply(response(kind, "", body.len(), body.as_bytes()))
     })
     .await;
     let dir = Scratch::dir("wafi-response-schema");
-    let operation = "get: {responses: {'200': {content: {application/json: {schema: \
-                     {type: object, properties: {id: {type: integer}}}}}}}}";
+    let json = "application/json: {schema: {type: object, properties: {id: {type: integer}}}}";
+    let operation = format!("get: {{responses: {{'200': {{content: {{{json}}}}}}}}}");
+    let lines = format!(
+        "get: {{responses: {{'200': {{content: {{{json}, application/x-ndjson: {{}}}}}}}}}}"
+    );
     let contract = dir.join("openapi.yaml");
     std::fs::write(
         &contract,
         format!(
             "openapi: 3.0.3\ninfo: {{title: t, version: '1'}}\npaths:\n  /ok:\n    {operation}\n  \
-             /bad:\n    {operation}\n"
+             /bad:\n    {operation}\n  /unlisted:\n    {operation}\n  /lines:\n    {lines}\n"
         ),
     )
     .unwrap();
@@ -554,20 +553,40 @@ async fn schema_checked(block: bool) -> SocketAddr {
         "[sites.app.api]\nopenapi = {:?}\nresponse_schemas = true\n{enforce}",
         contract.display().to_string()
     );
-    inspecting(up, &policy, "").await.0
+    inspecting(up, &policy, "").await
 }
 
 #[tokio::test]
 async fn a_response_outside_its_schema_is_refused_when_enforced() {
-    let gw = schema_checked(true).await;
+    let (gw, _) = schema_checked(true).await;
     assert_eq!(get(gw, "/ok").await.status, 200);
     let bad = get(gw, "/bad").await;
     assert_eq!(bad.status, 502);
     assert!(!bad.contains("h4sh"));
-    let gw = schema_checked(false).await;
+    let (gw, _) = schema_checked(false).await;
     let bad = get(gw, "/bad").await;
     assert_eq!(bad.status, 200);
     assert!(bad.contains("h4sh"));
+}
+
+/// The response schema describes one JSON document: a declared NDJSON answer
+/// is not held to it, in either mode. One the operation does not declare is.
+#[tokio::test]
+async fn ndjson_answers_are_not_held_to_the_json_schema() {
+    for block in [true, false] {
+        let (gw, app) = schema_checked(block).await;
+        let lines = get(gw, "/lines").await;
+        assert_eq!(lines.status, 200, "block={block}");
+        assert!(lines.contains(r#"{"id":2}"#), "block={block}");
+        let violations = || {
+            app.security.audit.recent(20, |e| {
+                e.rule.as_deref() == Some("response_schema_violation")
+            })
+        };
+        assert!(violations().is_empty(), "{:?}", violations());
+        let status = get(gw, "/unlisted").await.status;
+        assert_eq!(status, if block { 502 } else { 200 });
+    }
 }
 
 /// A contract deviation in an upstream's answer, detected or refused, is

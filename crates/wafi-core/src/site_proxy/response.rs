@@ -244,6 +244,7 @@ pub(super) async fn inspect_api_response(
             && api_resp_ct
                 .as_deref()
                 .is_some_and(crate::api::is_json_content_type)
+            && !m.operation.answers_in_lines(&headers)
     });
     let schema_blocking = schema_checked.is_some() && schema_action(api) == crate::api::Mode::Block;
     let api_want_contract_resp = api_matched.is_some_and(|m| {
