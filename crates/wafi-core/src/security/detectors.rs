@@ -37,6 +37,18 @@ pub struct Detector {
     bounded: bool,
 }
 
+impl Detector {
+    /// Whether a match must not start or end inside a word or a number.
+    pub fn bounded(&self) -> bool {
+        self.bounded
+    }
+
+    /// The regular expression, before the checks on what it matches.
+    pub fn pattern(&self) -> &str {
+        self.regex.as_str()
+    }
+}
+
 fn digits(s: &str) -> Vec<u32> {
     s.chars().filter_map(|c| c.to_digit(10)).collect()
 }
@@ -576,27 +588,40 @@ pub fn custom(name: &str, pattern: &str, class: Class) -> anyhow::Result<Detecto
 }
 
 fn bounded_at(text: &str, start: usize, end: usize) -> bool {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut before = text[..start].chars().rev();
-    let mut after = text[end..].chars();
+    starts_bounded(text.as_bytes(), start) && ends_bounded(text.as_bytes(), end)
+}
+
+fn word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+// "1.2.3.4.5" is not an address and "v1.4111..." not a card number.
+fn dotted(dot: Option<&u8>, next: Option<&u8>) -> bool {
+    dot == Some(&b'.') && next.is_some_and(u8::is_ascii_digit)
+}
+
+// Digit groups continuing past the match ("4111 1111 1111 1112") belong to a
+// longer number.
+fn grouped(separator: Option<&u8>, next: Option<&u8>) -> bool {
+    matches!(separator, Some(b' ' | b'-')) && next.is_some_and(u8::is_ascii_digit)
+}
+
+/// Whether a bounded detector's match may start at byte `start`.
+pub fn starts_bounded(text: &[u8], start: usize) -> bool {
+    let mut before = text[..start].iter().rev();
     let (b1, b2) = (before.next(), before.next());
-    let (a1, a2) = (after.next(), after.next());
-    // "1.2.3.4.5" is not an address and "v1.4111..." not a card number.
-    let dotted = |dot: Option<char>, next: Option<char>| {
-        dot == Some('.') && next.is_some_and(|c| c.is_ascii_digit())
-    };
-    // Digit groups continuing past the match ("4111 1111 1111 1112") belong
-    // to a longer number.
-    let numeric = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-    let grouped =
-        |sep: Option<char>, next: Option<char>| matches!(sep, Some(' ' | '-')) && numeric(next);
-    let matched = &text[start..end];
-    !b1.is_some_and(word)
-        && !a1.is_some_and(word)
+    !b1.is_some_and(|&b| word(b))
         && !dotted(b1, b2)
+        && !(text.get(start).is_some_and(u8::is_ascii_digit) && grouped(b1, b2))
+}
+
+/// Whether a bounded detector's match may end before byte `end`.
+pub fn ends_bounded(text: &[u8], end: usize) -> bool {
+    let mut after = text[end..].iter();
+    let (a1, a2) = (after.next(), after.next());
+    !a1.is_some_and(|&b| word(b))
         && !dotted(a1, a2)
-        && !(numeric(matched.chars().next()) && grouped(b1, b2))
-        && !(numeric(matched.chars().next_back()) && grouped(a1, a2))
+        && !(text[..end].last().is_some_and(u8::is_ascii_digit) && grouped(a1, a2))
 }
 
 /// All findings, earliest first, non-overlapping.

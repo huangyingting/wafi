@@ -152,6 +152,35 @@ pub(super) const MAX_TRACKED_EXTRA_FIELDS: usize = 64;
 
 pub(super) const MAX_PENDING_BUCKETS: usize = 128;
 
+/// The windows of a token or text: the whole as one segment, or its end and
+/// its beginning.
+fn push_edge<'a>(
+    segs: &mut Vec<((u64, String), &'a str, Cut)>,
+    key: (u64, String),
+    edge: &'a BucketEdge,
+) {
+    // A text kept whole is one segment; of a longer one, the two windows,
+    // each cut at the end it does not share with the text.
+    let whole = edge.head == edge.tail;
+    let (start, end) = if whole {
+        (Cut::No, Cut::No)
+    } else {
+        (Cut::Start, Cut::End)
+    };
+    if !edge.tail.is_empty() {
+        segs.push((key.clone(), edge.tail.as_str(), start));
+    }
+    if !edge.head.is_empty() && !whole {
+        segs.push((key, edge.head.as_str(), end));
+    }
+}
+
+/// Whether the text is a function's JSON arguments, whose strings and numbers
+/// are joined with other texts one by one and not as the JSON they stand in.
+fn is_json_args(name: &str) -> bool {
+    is_tool_arg_name(name) && !name.starts_with("tool_custom:")
+}
+
 /// Filters streamed completion chunks (`data: {...}` events).
 pub struct StreamFilter {
     guard: std::sync::Arc<LlmGuard>,
@@ -198,6 +227,8 @@ pub struct StreamFilter {
     /// `(base_bucket_key.0, "...#j{sub_id}")` so cross-chunk and intra-tool
     /// JSON splits are caught before emission.
     tool_json_pieces: Vec<((u64, String), usize, BucketEdge)>,
+    /// Where each tool's released arguments stand: the token still open.
+    tool_args: BTreeMap<(u64, String), ArgTokens>,
     /// Choice indices that have already emitted a non-null `finish_reason` or
     /// been flushed; any subsequent non-empty delta, extra field, or repeat
     /// `finish_reason` fails closed.
@@ -230,6 +261,7 @@ impl StreamFilter {
             pinned_meta: BTreeMap::new(),
             cross_bucket_edges: BTreeMap::new(),
             tool_json_pieces: Vec::new(),
+            tool_args: BTreeMap::new(),
             finished_choices: std::collections::BTreeSet::new(),
             flushed: false,
             cross_bucket_blocked: false,
@@ -283,12 +315,6 @@ impl StreamFilter {
         self.released.push_str(text);
     }
 
-    /// Bytes the scans across fields have given the detectors so far.
-    #[cfg(test)]
-    pub(super) fn cross_scanned(&self) -> usize {
-        self.cross.scanned
-    }
-
     /// Bytes of stream text the filter holds.
     #[cfg(test)]
     pub(super) fn held_bytes(&self) -> usize {
@@ -307,6 +333,11 @@ impl StreamFilter {
                 .tool_json_pieces
                 .iter()
                 .map(|(_, _, e)| edge(e))
+                .sum::<usize>()
+            + self
+                .tool_args
+                .values()
+                .map(|a| a.open().map_or(0, |e| edge(&e)))
                 .sum::<usize>()
     }
 
@@ -372,30 +403,34 @@ impl StreamFilter {
             let pending_keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
             let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
             self.push_pending_cross_segments(&pending_keys, None, &mut owned_pending);
+            let mut cross = std::mem::take(&mut self.cross);
             let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
             self.push_tracked_cross_segments(None, &mut segs);
             for (pk, val) in &owned_pending {
                 segs.push((pk.clone(), val.as_str(), Cut::No));
             }
-            if segs.len() >= 2 {
-                let mut cross = self.cross;
-                let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
-                self.cross = cross;
-                for (f, mode) in hits {
-                    match mode {
-                        Mode::Block | Mode::Redact => {
-                            self.report.add(Mode::Block, &f.kind);
-                            self.stopped = true;
-                            self.cross_bucket_blocked = true;
-                            return false;
-                        }
-                        Mode::Detect => self.report.add(Mode::Detect, &f.kind),
-                        Mode::Off => {}
+            let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+            self.cross = cross;
+            for (f, mode) in hits {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.report.add(Mode::Block, &f.kind);
+                        self.stopped = true;
+                        self.cross_bucket_blocked = true;
+                        return false;
                     }
+                    Mode::Detect => self.report.add(Mode::Detect, &f.kind),
+                    Mode::Off => {}
                 }
             }
         }
         true
+    }
+
+    /// Bytes the scans across fields have drawn so far.
+    #[cfg(test)]
+    pub(super) fn cross_scanned(&self) -> usize {
+        self.cross.scanned
     }
 
     /// Halt the stream fail-closed with an audit reason.
@@ -582,11 +617,14 @@ impl StreamFilter {
             // Decompose tool-argument payloads (unescaped + JSON string pieces)
             // so JSON punctuation or `\uXXXX` escapes cannot hide intra-tool or
             // cross-bucket/cross-metadata splits.
-            let tool_pieces: Vec<String> = if is_tool_arg {
-                tool_arg_cross_segments(&text)
-            } else {
-                Vec::new()
-            };
+            let mut args = is_tool_arg.then(|| {
+                let json = !name.starts_with("tool_custom:");
+                let state = self.tool_args.get(&key).cloned();
+                state.unwrap_or_else(|| ArgTokens::new(json))
+            });
+            // The tokens this text finishes, and the one it leaves open.
+            let tool_pieces = args.as_mut().map(|a| a.feed(&text)).unwrap_or_default();
+            let open = args.as_ref().and_then(ArgTokens::open);
             let decoded_text = if is_tool_arg && text.contains('\\') {
                 unescape_json_with_map(&text).0
             } else {
@@ -596,41 +634,42 @@ impl StreamFilter {
             let pending_keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
             let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
             self.push_pending_cross_segments(&pending_keys, Some(&key), &mut owned_pending);
+            let mut cross = std::mem::take(&mut self.cross);
             let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
             self.push_tracked_cross_segments(Some(&key), &mut segs);
             for (pk, val) in &owned_pending {
                 segs.push((pk.clone(), val.as_str(), Cut::No));
             }
-            if is_tool_arg && !tool_pieces.is_empty() {
-                for (sub_i, piece) in tool_pieces.iter().enumerate() {
-                    let id = (index, format!("{name}#rel{sub_i}"));
-                    segs.push((id, piece.as_str(), Cut::No));
-                }
-                if !decoded_text.is_empty() && !tool_pieces.iter().any(|p| p == &decoded_text) {
-                    segs.push((key.clone(), decoded_text.as_str(), Cut::No));
-                }
-            } else if !decoded_text.is_empty() {
+            for (sub_i, token) in tool_pieces.iter().chain(&open).enumerate() {
+                let sub_key = (index, format!("{name}#rel{sub_i}"));
+                push_edge(&mut segs, sub_key, token);
+            }
+            let is_token = |t: &BucketEdge| t.head == decoded_text && t.tail == decoded_text;
+            if !decoded_text.is_empty()
+                && !is_json_args(name)
+                && !tool_pieces.iter().chain(&open).any(is_token)
+            {
                 segs.push((key.clone(), decoded_text.as_str(), Cut::No));
             }
-            if segs.len() >= 2 {
-                let mut cross = self.cross;
-                let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
-                self.cross = cross;
-                for (f, mode) in hits {
-                    match mode {
-                        Mode::Block | Mode::Redact => {
-                            self.stopped = true;
-                            self.cross_bucket_blocked = true;
-                            self.report.add(Mode::Block, &f.kind);
-                            return String::new();
-                        }
-                        Mode::Detect => self.report.add(Mode::Detect, &f.kind),
-                        Mode::Off => {}
+            let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+            self.cross = cross;
+            for (f, mode) in hits {
+                match mode {
+                    Mode::Block | Mode::Redact => {
+                        self.stopped = true;
+                        self.cross_bucket_blocked = true;
+                        self.report.add(Mode::Block, &f.kind);
+                        return String::new();
                     }
+                    Mode::Detect => self.report.add(Mode::Detect, &f.kind),
+                    Mode::Off => {}
                 }
             }
             if !self.record_cross_bucket_edge(key.clone(), &decoded_text, &tool_pieces) {
                 return String::new();
+            }
+            if let Some(args) = args {
+                self.tool_args.insert(key.clone(), args);
             }
         }
         if !rest.is_empty() && !self.stopped {
@@ -646,7 +685,7 @@ impl StreamFilter {
         &mut self,
         key: (u64, String),
         decoded_text: &str,
-        tool_pieces: &[String],
+        tool_pieces: &[BucketEdge],
     ) -> bool {
         if !decoded_text.is_empty() {
             if let Some(edge) = self.cross_bucket_edges.get_mut(&key) {
@@ -674,14 +713,8 @@ impl StreamFilter {
                 );
             }
         }
-        for piece in tool_pieces {
-            if piece.is_empty() {
-                continue;
-            }
-            let edge = BucketEdge {
-                head: head_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string(),
-                tail: tail_bytes_utf8(piece, CROSS_EDGE_BYTES).to_string(),
-            };
+        for edge in tool_pieces {
+            let edge = edge.clone();
             let already = self.tool_json_pieces.iter().any(|(pk, _, prev)| {
                 pk == &key && prev.head == edge.head && prev.tail == edge.tail
             });
@@ -710,35 +743,38 @@ impl StreamFilter {
                 segs.push(((u64::MAX, format!("meta:{k}")), v.as_str(), Cut::No));
             }
         }
-        // A text kept whole is one segment; of a longer one, the two windows,
-        // each cut at the end it does not share with the text.
-        let mut push = |key: (u64, String), edge: &'a BucketEdge| {
-            let whole = edge.head == edge.tail;
-            let (start, end) = if whole {
-                (Cut::No, Cut::No)
-            } else {
-                (Cut::Start, Cut::End)
-            };
-            if !edge.tail.is_empty() {
-                segs.push((key.clone(), edge.tail.as_str(), start));
-            }
-            if !edge.head.is_empty() && !whole {
-                segs.push((key, edge.head.as_str(), end));
-            }
-        };
         for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
-            push((u64::MAX - 1, format!("ek:{i}")), edge);
+            push_edge(segs, (u64::MAX - 1, format!("ek:{i}")), edge);
         }
         for (i, edge) in self.extra_values_pieces.iter().enumerate() {
-            push((u64::MAX - 1, format!("ev:{i}")), edge);
+            push_edge(segs, (u64::MAX - 1, format!("ev:{i}")), edge);
         }
         for (pk, edge) in &self.cross_bucket_edges {
-            if skip_bucket_edge != Some(pk) {
-                push(pk.clone(), edge);
+            if skip_bucket_edge != Some(pk) && !is_json_args(&pk.1) {
+                push_edge(segs, pk.clone(), edge);
+            }
+        }
+        for (pk, state) in &self.tool_args {
+            if skip_bucket_edge == Some(pk) {
+                continue;
+            }
+            if let Some((head, tail)) = state.open_windows() {
+                let open_key = (pk.0, format!("{}#open", pk.1));
+                let (start, end) = if head == tail {
+                    (Cut::No, Cut::No)
+                } else {
+                    (Cut::Start, Cut::End)
+                };
+                if !tail.is_empty() {
+                    segs.push((open_key.clone(), tail, start));
+                }
+                if head != tail {
+                    segs.push((open_key, head, end));
+                }
             }
         }
         for (pk, sub_id, edge) in &self.tool_json_pieces {
-            push((pk.0, format!("{}#j{sub_id}", pk.1)), edge);
+            push_edge(segs, (pk.0, format!("{}#j{sub_id}", pk.1)), edge);
         }
     }
 
@@ -759,7 +795,21 @@ impl StreamFilter {
                 continue;
             }
             if is_tool_arg_name(&key.1) {
-                let pieces = tool_arg_cross_segments(val);
+                // What is pending, read from where the released text left off;
+                // the released part of an open token is tracked already.
+                let json = !key.1.starts_with("tool_custom:");
+                let mut state = self.tool_args.get(key).cloned();
+                let state = state.get_or_insert_with(|| ArgTokens::new(json));
+                state.forget_open();
+                let mut tokens = state.feed(val);
+                tokens.extend(state.open());
+                let mut pieces: Vec<String> = Vec::new();
+                for token in tokens {
+                    if token.head != token.tail {
+                        pieces.push(token.head);
+                    }
+                    pieces.push(token.tail);
+                }
                 if pieces.is_empty() {
                     let decoded = if val.contains('\\') {
                         unescape_json_with_map(val).0
@@ -796,12 +846,9 @@ impl StreamFilter {
         // `"alice@example.c"` before `"om"` arrives) are cross-scanned against
         // `pinned_meta` in `release()` once releasable and in
         // `scan_ordered_buckets()` whenever 2+ buckets are pending together.
+        let mut cross = std::mem::take(&mut self.cross);
         let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
         self.push_tracked_cross_segments(None, &mut segs);
-        if segs.len() < 2 {
-            return true;
-        }
-        let mut cross = self.cross;
         let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
         self.cross = cross;
         for (f, mode) in hits {
@@ -835,19 +882,23 @@ impl StreamFilter {
         self.bucket_order.clear();
     }
 
-    fn scan_ordered_buckets(&mut self, ordered: &[(u64, String)]) -> bool {
+    /// Scan the pending buckets in `ordered` with all that is tracked;
+    /// `reordered` when they were just scanned in another order.
+    fn scan_ordered_buckets(&mut self, ordered: &[(u64, String)], reordered: bool) -> bool {
         if ordered.len() < 2 {
             return true;
         }
         let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
         self.push_pending_cross_segments(ordered, None, &mut owned_pending);
+        let mut cross = std::mem::take(&mut self.cross);
         let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
         self.push_tracked_cross_segments(None, &mut segs);
+        let tracked = segs.len();
         for (pk, val) in &owned_pending {
             segs.push((pk.clone(), val.as_str(), Cut::No));
         }
-        let mut cross = self.cross;
-        let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+        let from = if reordered { tracked } else { segs.len() };
+        let hits = scan_reordered_spans(&self.guard.output, &segs, from, &mut cross);
         self.cross = cross;
         for (f, mode) in hits {
             match mode {
@@ -871,11 +922,11 @@ impl StreamFilter {
             .filter(|k| self.pending.contains_key(*k))
             .cloned()
             .collect();
-        if !self.scan_ordered_buckets(&wire) {
+        if !self.scan_ordered_buckets(&wire, false) {
             return false;
         }
         let canon: Vec<(u64, String)> = self.pending.keys().cloned().collect();
-        canon == wire || self.scan_ordered_buckets(&canon)
+        canon == wire || self.scan_ordered_buckets(&canon, true)
     }
 
     /// The names of the texts pending for a choice, in wire arrival order.

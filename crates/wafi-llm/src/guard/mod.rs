@@ -10,7 +10,11 @@ pub mod injection_model;
 pub mod normalize;
 
 mod api_shapes;
+#[cfg(test)]
+mod cross_oracle;
 mod cross_scan;
+#[cfg(test)]
+mod cross_tests;
 mod encoded;
 mod join;
 mod json_escape;
@@ -19,6 +23,7 @@ mod request;
 mod response;
 mod schema;
 mod stage;
+mod stitch;
 mod stream;
 
 pub use self::place::{Place, Unread};

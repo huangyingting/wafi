@@ -2182,21 +2182,6 @@ async fn numeric_segments_head_tail_long_secrets_and_triple_budget_invariants() 
                 }]
             }),
         ),
-        (
-            "output short numbers bridging credit card",
-            json!({
-                "id": "1",
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "ok",
-                        "extra_parts": [4532, "0151", 1283, "0366"]
-                    },
-                    "finish_reason": "stop"
-                }]
-            }),
-        ),
     ] {
         let mut resp = resp_in;
         let report = guard.inspect_completion(&mut resp, &imds).await;
@@ -2212,6 +2197,28 @@ async fn numeric_segments_head_tail_long_secrets_and_triple_budget_invariants() 
             "Alert 1 output leaked ({label}): {resp}"
         );
     }
+
+    // Numbers that stand apart add up to a card number by chance: recorded,
+    // and passed.
+    let mut resp = json!({
+        "id": "1",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "ok",
+                "extra_parts": [4532, "0151", 1283, "0366"]
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let report = guard.inspect_completion(&mut resp, &imds).await;
+    assert!(
+        report.findings.iter().all(|f| f.starts_with("detect:"))
+            && report.findings.iter().any(|f| f == "detect:credit_card"),
+        "{report:?}"
+    );
+    assert!(resp.to_string().contains("0366"), "{resp}");
 
     // Input siblings: short number bridging a secret in metadata, cross-turn
     // message split, and plain-JSON tool_calls.function.arguments split.
@@ -2498,19 +2505,13 @@ async fn partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned
 
     // 1. Alert 2: Partial (unclosed) streamed tool JSON with bare numeric
     //    bridges must strip JSON punctuation cleanly so numbers bridge adjacent
-    //    string segments (AWS key + split numeric credit card).
-    for (label, partial_args, forbidden) in [
-        (
+    //    string segments (an AWS key). Bare numbers alone are only recorded.
+    {
+        let (label, partial_args, forbidden) = (
             "partial tool JSON numeric bridge AWS key",
             r#"{"a":"AKIAIOSFODNN","b":7,"c":"EXAMPLE""#,
             "EXAMPLE",
-        ),
-        (
-            "partial tool JSON split numeric credit card",
-            r#"{"a":45320151,"b":12830366"#,
-            "12830366",
-        ),
-    ] {
+        );
         let mut filter = guard.stream_filter(true).unwrap();
         let mut emitted = String::new();
         let mut c = json!({
@@ -2539,6 +2540,22 @@ async fn partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned
             "Alert 2 stream leaked ({label}): {emitted}"
         );
     }
+
+    let mut filter = guard.stream_filter(true).unwrap();
+    let mut c = json!({"id": "1", "model": "gpt-4o", "choices": [{"index": 0,
+        "delta": {"tool_calls": [{"index": 0, "function": {"name": "f",
+            "arguments": r#"{"a":45320151,"b":12830366"#}}]},
+        "finish_reason": "stop"}]});
+    assert!(filter.chunk(&mut c) && !filter.stopped, "{c}");
+    assert!(
+        filter
+            .report
+            .findings
+            .iter()
+            .any(|f| f == "detect:credit_card"),
+        "{:?}",
+        filter.report.findings
+    );
 
     // 2. Alert 3: Input `content` array parts, `name` + `content` with >512B
     //    benign tail, and custom tool `"input"` JSON must preserve per-part
@@ -2673,7 +2690,7 @@ async fn partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned
         (
             "pinned_meta + two releasing delta buckets on chunk 1",
             vec![json!({
-                "id": "4532",
+                "id": "req-4532",
                 "model": "gpt-4o",
                 "choices": [{
                     "index": 0,
@@ -2686,7 +2703,7 @@ async fn partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned
         (
             "pinned_meta + releasing bucket + held pending bucket on chunk 1",
             vec![json!({
-                "id": "4532",
+                "id": "req-4532",
                 "model": "gpt-4o",
                 "choices": [{
                     "index": 0,

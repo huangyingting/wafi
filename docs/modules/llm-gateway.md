@@ -364,6 +364,16 @@ flowchart TD
   mode.
 - A secret split between parts or messages is found by scanning joined texts.
   What cannot be redacted in place there is blocked instead.
+- One kind of finding is only recorded: one put together from two or more
+  separate texts that are each nothing but a number (digits with spaces,
+  hyphens, dots and a leading `+`, as a JSON number or a string of digits is).
+  Numbers that stand apart add up to card and identity numbers by chance, so
+  such a finding is reported as `detect:<kind>` and neither redacts nor blocks,
+  whatever the detector's mode. A match inside one field or in unbroken text,
+  and a join where any piece has other characters (a key, an IBAN, prose), is
+  enforced as configured. The strings and numbers of a function call's
+  arguments are each a text of their own; in a stream they are not also joined
+  as the JSON they stand in.
 - Embeddings and Responses requests are mapped onto the chat shape, checked,
   and redactions written back where they came from.
 - **Normalisation** (`normalize.rs`) applies Unicode NFKC, removes invisible
@@ -621,12 +631,18 @@ Limitations:
   would not help: on an 8-vCPU Xeon 8370C with the default two threads, 2,000
   words cost 6-11 CPU-seconds (3-6 s of wall time), 8,000 words 30-45 (16-23 s)
   and 32,000 words 115 (59 s), against a `timeout_ms` of 3 s.
-- The scan for secrets split across fields tries combinations of them within a
-  fixed budget, which short texts reach soon: 17 messages of 40 bytes, 91 of
-  1,000. Where a personal-data or credential check (or a pattern) redacts or
-  blocks, such a request is refused (`cross_segment_scan_limit_exceeded`);
-  where all of them only detect, it passes with the finding recorded; with none
-  nothing is scanned.
+- The scan for secrets split across fields follows each detector's partial
+  matches from the end of one text into the others, and has the detector confirm
+  what completes. Up to four pieces (five among five texts or fewer) are found
+  in any order where they lie within 64 texts of each other; pieces in
+  neighbouring texts, in order or backwards, however many. Text that keeps many
+  partial matches alive uses up the scan's allowance (16 MiB for a request or
+  response; for a stream 64 MiB, 2 MiB an event and 8 KiB a byte of text, which
+  also pays for what each scan reads of the texts it holds): where a
+  personal-data or credential check (or a pattern) redacts or blocks, such a
+  request is refused (`cross_segment_scan_limit_exceeded`); where all of them
+  only detect, it passes with the finding recorded; with none nothing is
+  scanned.
 - A circuit stays open for a fixed time; it does not half-open with a trial
   request.
 - The cache is per process and does not notice a backend change behind a model

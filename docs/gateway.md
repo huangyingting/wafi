@@ -3902,11 +3902,21 @@ passwords; plus your own `llm.patterns`. Blocked prompts get
 withheld with `finish_reason: "content_filter"`, as Azure OpenAI does.
 Streams are filtered in flight.
 
-Secrets split across messages and fields are looked for within a fixed budget,
-which a conversation of some tens of short messages can use up. Where a
-personal-data or credential check redacts or blocks, such a request is refused
-(`cross_segment_scan_limit_exceeded`); where they only detect, it passes and the
-finding is recorded.
+Secrets split across messages and fields are looked for by following partial
+matches from one text into the others, so a long conversation costs in
+proportion to its length. Pieces are found in any order where they lie within
+64 texts of each other, and farther apart only when nothing stands between
+them. Text built to keep many partial matches alive uses up the scan's
+allowance: where a personal-data or credential check redacts or blocks, such a
+request is refused (`cross_segment_scan_limit_exceeded`); where they only
+detect, it passes and the finding is recorded.
+
+One such finding is only recorded, as `detect:<kind>`, and neither redacts nor
+blocks: one put together from two or more separate texts that are each nothing
+but a number (digits with spaces, hyphens, dots and a leading `+`; JSON numbers
+or strings of digits), since numbers that stand apart add up to card and
+identity numbers by chance. A match inside one field or in unbroken text, and a
+join where any piece has other characters, is enforced as configured.
 
 What is inspected:
 

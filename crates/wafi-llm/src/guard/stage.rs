@@ -2,10 +2,14 @@
 //! find in a text.
 
 use super::detectors::{self, Class, Detector, Finding};
+use super::stitch::Automaton;
 use super::{LlmConfig, Mode, Scope, StageConfig};
+use anyhow::Context;
 
 pub(super) struct Stage {
     pub(super) detectors: Vec<(Detector, Mode)>,
+    /// Each detector's automaton, for splits across texts.
+    pub(super) splits: Vec<Automaton>,
 }
 
 impl Stage {
@@ -39,7 +43,25 @@ impl Stage {
                 out.push((detectors::custom(&p.name, &p.regex, Class::Secret)?, p.mode));
             }
         }
-        Ok(Self { detectors: out })
+        let splits = out
+            .iter()
+            .map(|(d, _)| {
+                let automaton = Automaton::new(d.pattern(), d.bounded())
+                    .with_context(|| format!("pattern {}", d.name))?;
+                if !automaton.is_built() {
+                    tracing::debug!(
+                        pattern = d.name,
+                        "its automaton is too large to build ahead: splits across texts are \
+                         looked for more slowly"
+                    );
+                }
+                Ok(automaton)
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            detectors: out,
+            splits,
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {

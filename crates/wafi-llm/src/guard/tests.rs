@@ -933,46 +933,67 @@ async fn detect_only_records_what_it_cannot_read_and_passes_it() {
 }
 
 #[tokio::test]
-async fn a_long_conversation_meets_the_scan_limit_as_its_checks_say() {
+async fn a_long_conversation_passes_and_the_scan_limit_follows_the_checks() {
     let imds = wafi_http::client::Client::new();
-    let messages: Vec<Value> = (0..200)
-        .map(|i| {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            json!({"role": role, "content": format!("turn {i}: tell me more about that")})
-        })
-        .collect();
-    let body = json!({"model": "m", "messages": Value::Array(messages)});
-    let limit = "cross_segment_scan_limit_exceeded";
-
-    // No detector: nothing is scanned across fields, nothing to report.
-    for config in ["", "input = { injection = \"block\" }"] {
+    let conversation = |texts: Vec<String>| {
+        let messages: Vec<Value> = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| json!({"role": ["user", "assistant"][i % 2], "content": text}))
+            .collect();
+        json!({"model": "m", "messages": Value::Array(messages)})
+    };
+    let chat = conversation(
+        (0..200)
+            .map(|i| format!("turn {i}: tell me more about that"))
+            .collect(),
+    );
+    let detect = r#"input = { pii = "detect", secrets = "detect", injection = "block" }"#;
+    let enforcing = [
+        "input = { secrets = \"block\" }",
+        r#"input = { pii = "redact", secrets = "detect" }"#,
+    ];
+    for config in ["", detect].into_iter().chain(enforcing) {
         let report = guard(config)
-            .inspect_request(&mut body.clone(), &imds)
+            .inspect_request(&mut chat.clone(), &imds)
             .await
             .unwrap_or_else(|e| panic!("{config}: {}", e.reason));
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
+
+    // Texts whose splits cannot all be judged.
+    let mut state = 9u64;
+    let texts = super::cross_tests::never_confirmed(&mut |n| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    });
+    let body = conversation(texts);
+    let limit = "cross_segment_scan_limit_exceeded";
+    // No detector: nothing is scanned across fields.
+    let report = guard("input = { injection = \"block\" }")
+        .inspect_request(&mut body.clone(), &imds)
+        .await
+        .unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
     // Detectors that only detect: recorded, and passed.
-    let detect = r#"input = { pii = "detect", secrets = "detect", injection = "block" }"#;
     let mut sent = body.clone();
-    let report = guard(detect)
+    let never = super::cross_tests::NEVER;
+    let report = guard(&format!("input = {{ secrets = \"detect\" }}\n{never}"))
         .inspect_request(&mut sent, &imds)
         .await
         .unwrap_or_else(|e| panic!("{}", e.reason));
     assert_eq!(report.findings, [format!("detect:{limit}")]);
     assert_eq!(sent, body);
     // A detector that redacts or blocks: refused.
-    for config in [
-        "input = { secrets = \"block\" }",
-        r#"input = { pii = "redact", secrets = "detect" }"#,
-    ] {
-        let refused = guard(config)
+    for config in enforcing {
+        let refused = guard(&format!("{config}\n{never}"))
             .inspect_request(&mut body.clone(), &imds)
             .await
             .expect_err(config);
         assert_eq!(refused.status, 400, "{config}");
         assert_eq!(refused.reason, format!("{limit} in the prompt"), "{config}");
-        assert_eq!(refused.report.findings, [format!("block:{limit}")]);
     }
 }
 

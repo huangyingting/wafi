@@ -1,8 +1,13 @@
 //! Cross-segment and cross-bucket boundary scanning helpers.
 
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::ops::Range;
+
 use wafi_common::json::Value;
 
 use super::detectors::{self, Class, Finding};
+use super::stitch;
 use super::{Mode, Stage, unescape_json_with_map};
 
 /// Head and tail boundary slices retained per stream bucket so neither
@@ -17,19 +22,57 @@ pub(super) struct BucketEdge {
 pub(super) const MAX_CROSS_PIECES: usize = 64;
 pub(super) const MAX_CROSS_PIECE_BYTES: usize = 512;
 pub(super) const MAX_TRACKED_CROSS_BUCKETS: usize = 128;
-pub(super) const MAX_TOOL_JSON_PIECES: usize = 128;
+pub(super) const MAX_TOOL_JSON_PIECES: usize = 1024;
 pub(super) const CROSS_EDGE_BYTES: usize = 512;
-/// What the combinatorial passes may scan over all the calls for one request or
-/// response: more than one call's passes together, so a single large scan is
-/// not cut short, and fixed, so the total does not grow with the calls.
-const CROSS_SCAN_BYTES: usize = 64 << 20;
-/// What each event of a stream, and each byte of its text, adds to the
-/// stream's allowance.
-const CROSS_SCAN_PER_EVENT: usize = 2 << 20;
-const CROSS_SCAN_PER_BYTE: usize = 8 << 10;
+/// Bytes the scans across texts may read over all the calls for one request or
+/// response, on partial matches and candidates; what they read besides is
+/// linear in the body.
+pub(super) const CROSS_SCAN_BYTES: usize = 16 << 20;
+/// A stream scans once a chunk, and everything a scan reads is drawn on its
+/// allowance. That starts with this and grows with each event and each byte of
+/// text, so what a stream's scans read is linear in the stream; one scan takes
+/// no more than `STREAM_CALL_BYTES` of it.
+const STREAM_START_BYTES: usize = 64 << 20;
+const STREAM_EVENT_BYTES: usize = 2 << 20;
+const STREAM_TEXT_BYTES: usize = 8 << 10;
+const STREAM_CALL_BYTES: usize = 16 << 20;
+/// Of what stands on either side of a new text, how much is joined with it.
+const JOIN_CONTEXT_BYTES: usize = 4096;
+/// What judging a candidate costs beside its bytes: every detector is set to
+/// work on it.
+const CANDIDATE_BYTES: usize = 256;
+/// Of the text a match starts in, what is read again to confirm it.
+const CONFIRM_BYTES: usize = 4096;
+/// Read past a match's end when confirming it: the detectors look at what
+/// follows.
+const CONTEXT_BYTES: usize = 64;
+
+/// The segments of a stream's last scan: the next one looks again only where
+/// there is something else.
+#[derive(Default)]
+struct Seen {
+    /// Keyed anew for each stream, so that no text can be made to pass for one
+    /// already read.
+    hasher: RandomState,
+    hashes: HashSet<u64>,
+}
+
+impl Seen {
+    /// Which of `segments` the last scan did not have; now it had all of them.
+    fn fresh<K: Hash>(&mut self, segments: &[(&K, &str)], cuts: &[Cut]) -> Vec<bool> {
+        let hashes: Vec<u64> = segments
+            .iter()
+            .zip(cuts)
+            .map(|s| self.hasher.hash_one(s))
+            .collect();
+        let fresh = hashes.iter().map(|h| !self.hashes.contains(h)).collect();
+        self.hashes = hashes.into_iter().collect();
+        fresh
+    }
+}
 
 /// Whether a segment is a window on a longer text, and which end was cut off.
-/// A cut end is next to nothing: such a window is only scanned with its other
+/// A cut end is next to nothing: such a window is only stitched with its other
 /// end towards the other segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Cut {
@@ -40,50 +83,50 @@ pub(super) enum Cut {
     End,
 }
 
-/// What is left of [`CROSS_SCAN_BYTES`] for a request, response or stream.
-#[derive(Clone, Copy, Debug)]
+/// What is left to read for a request, response or stream.
+#[derive(Default)]
 pub(super) struct CrossAllowance {
-    bytes: usize,
-    /// A limit was reached: later calls only scan their texts joined whole.
-    spent: bool,
-    /// Bytes given to the detectors by the scans across fields.
-    pub scanned: usize,
-    /// Whether the pass over five segments or fewer counts too: a stream
-    /// repeats it with every chunk.
-    every_pass: bool,
+    pub(super) bytes: usize,
+    per_call: usize,
+    /// A limit was reached: later calls only scan their texts joined.
+    pub(super) spent: bool,
+    /// Of a stream.
+    seen: Option<Seen>,
+    /// Bytes drawn so far.
+    pub(super) scanned: usize,
 }
 
 impl CrossAllowance {
     pub fn request() -> Self {
         Self {
             bytes: CROSS_SCAN_BYTES,
-            spent: false,
-            scanned: 0,
-            every_pass: false,
+            per_call: usize::MAX,
+            ..Self::default()
         }
     }
 
-    /// A stream scans again with each chunk: its allowance grows with its
-    /// [events](Self::event) and the text they bring, so the total stays
-    /// linear in what the stream is.
     pub fn stream() -> Self {
         Self {
-            every_pass: true,
-            ..Self::request()
+            bytes: STREAM_START_BYTES,
+            per_call: STREAM_CALL_BYTES,
+            seen: Some(Seen::default()),
+            ..Self::default()
         }
     }
 
+    /// A stream had another event.
     pub fn event(&mut self) {
-        self.bytes = self.bytes.saturating_add(CROSS_SCAN_PER_EVENT);
+        self.bytes = self.bytes.saturating_add(STREAM_EVENT_BYTES);
     }
 
+    /// A stream brought `len` more bytes of text.
     pub fn received(&mut self, len: usize) {
         self.bytes = self
             .bytes
-            .saturating_add(len.saturating_mul(CROSS_SCAN_PER_BYTE));
+            .saturating_add(len.saturating_mul(STREAM_TEXT_BYTES));
     }
 
-    /// The finding for a scan that could not cover every combination: refused
+    /// The finding for a scan that could not cover every split: refused
     /// where a detector redacts or blocks, recorded where all only detect.
     fn limit_reached(&mut self, stage: &Stage) -> (Finding, Mode) {
         self.spent = true;
@@ -214,6 +257,123 @@ pub(super) fn sanitize_pending_for_cross_scan(stage: &Stage, text: &str) -> Stri
     }
 }
 
+/// The strings and numbers of streamed tool arguments, followed from one
+/// release to the next, so that a value arriving in pieces stays one piece.
+#[derive(Clone, Debug)]
+pub(super) struct ArgTokens {
+    /// JSON arguments; else free text, split only at quotes.
+    json: bool,
+    in_string: bool,
+    escaped: bool,
+    /// The digits of a `\u` escape so far, and how many.
+    unicode: Option<(u32, u8)>,
+    /// The token being read: its first and last bytes.
+    head: String,
+    tail: String,
+}
+
+impl ArgTokens {
+    pub fn new(json: bool) -> Self {
+        Self {
+            json,
+            in_string: false,
+            escaped: false,
+            unicode: None,
+            head: String::new(),
+            tail: String::new(),
+        }
+    }
+
+    /// The token still open.
+    pub fn open(&self) -> Option<BucketEdge> {
+        (!self.head.is_empty()).then(|| BucketEdge {
+            head: self.head.clone(),
+            tail: tail_bytes_utf8(&self.tail, CROSS_EDGE_BYTES).to_string(),
+        })
+    }
+
+    /// The first and last bytes of the token still open, borrowed.
+    pub fn open_windows(&self) -> Option<(&str, &str)> {
+        let tail = tail_bytes_utf8(&self.tail, CROSS_EDGE_BYTES);
+        (!self.head.is_empty()).then_some((self.head.as_str(), tail))
+    }
+
+    /// Forget what the open token holds, keeping where it stands.
+    pub fn forget_open(&mut self) {
+        self.head.clear();
+        self.tail.clear();
+    }
+
+    fn push(&mut self, c: char) {
+        if self.head.len() + c.len_utf8() <= CROSS_EDGE_BYTES {
+            self.head.push(c);
+        }
+        self.tail.push(c);
+        // Cut now and then, not with every character.
+        if self.tail.len() > 2 * CROSS_EDGE_BYTES {
+            self.tail = tail_bytes_utf8(&self.tail, CROSS_EDGE_BYTES).to_string();
+        }
+    }
+
+    fn finish(&mut self, done: &mut Vec<BucketEdge>) {
+        if let Some(token) = self.open()
+            && !(self.json && matches!(token.head.as_str(), "true" | "false" | "null"))
+        {
+            done.push(token);
+        }
+        self.forget_open();
+    }
+
+    /// Read on, returning the tokens finished.
+    pub fn feed(&mut self, fragment: &str) -> Vec<BucketEdge> {
+        let mut done = Vec::new();
+        for c in fragment.chars() {
+            if let Some((value, digits)) = self.unicode.take() {
+                match c.to_digit(16) {
+                    Some(digit) if digits == 3 => {
+                        let decoded = char::from_u32(value * 16 + digit);
+                        self.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+                        continue;
+                    }
+                    Some(digit) => {
+                        self.unicode = Some((value * 16 + digit, digits + 1));
+                        continue;
+                    }
+                    None => self.push(char::REPLACEMENT_CHARACTER),
+                }
+            }
+            if self.escaped {
+                self.escaped = false;
+                match c {
+                    'u' => self.unicode = Some((0, 0)),
+                    'n' => self.push('\n'),
+                    't' => self.push('\t'),
+                    'r' => self.push('\r'),
+                    'b' => self.push('\u{8}'),
+                    'f' => self.push('\u{c}'),
+                    other => self.push(other),
+                }
+                continue;
+            }
+            match c {
+                '\\' => self.escaped = true,
+                '"' => {
+                    self.finish(&mut done);
+                    self.in_string = !self.in_string;
+                }
+                '{' | '}' | '[' | ']' | ':' | ',' if self.json && !self.in_string => {
+                    self.finish(&mut done);
+                }
+                c if c.is_ascii_whitespace() && self.json && !self.in_string => {
+                    self.finish(&mut done);
+                }
+                c => self.push(c),
+            }
+        }
+        done
+    }
+}
+
 /// Decompose a tool-argument payload (valid JSON, partial/streamed JSON
 /// fragment, or raw `\uXXXX`-escaped string) into decoded string segments so
 /// JSON punctuation (`{"a":"...","b":"..."}`) and escape sequences never hide
@@ -289,450 +449,211 @@ pub(super) fn tool_arg_cross_segments(raw: &str) -> Vec<String> {
     out
 }
 
-/// Scan cross-segment combinations of `segments` in chunked `Stage::scan`
-/// passes, returning findings that cross at least two segments with distinct
-/// keys `K`. A segment [cut](Cut) at one end is only scanned with that end
-/// outwards, except in the two concatenations of all of them. Surrounding each
-/// sequence with `\n\0\n` isolates boundaries so leading/trailing benign
-/// alphanumeric fields cannot mask word boundaries.
+fn blocking(hits: &[(Finding, Mode)]) -> bool {
+    hits.iter()
+        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+}
+
+/// Whether a text is a number and no more: digits with spaces, hyphens, dots
+/// and a leading `+`, as a JSON number or a string of digits is.
+pub(super) fn only_a_number(text: &str) -> bool {
+    let text = text.trim_start();
+    text.strip_prefix('+')
+        .unwrap_or(text)
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b' ' | b'-' | b'.'))
+}
+
+/// Judge the texts of `order` joined, adding one of each kind of finding that
+/// takes in more than one key. One whose texts are each [only a
+/// number](only_a_number) is recorded and no more: numbers that stand apart
+/// add up to card and identity numbers by chance. With `end`, a match is known
+/// to reach no further than that into the last text, and only what is near it
+/// is read. Returns the bytes read.
+fn judge<K: PartialEq>(
+    stage: &Stage,
+    segments: &[(&K, &str)],
+    order: &[usize],
+    end: Option<usize>,
+    hits: &mut Vec<(Finding, Mode)>,
+) -> usize {
+    let mut joined = String::new();
+    let mut ranges = Vec::with_capacity(order.len());
+    for (position, &i) in order.iter().enumerate() {
+        let mut text = segments[i].1;
+        if let Some(end) = end {
+            if position == 0 {
+                text = tail_bytes_utf8(text, CONFIRM_BYTES);
+            } else if position + 1 == order.len() {
+                text = head_bytes_utf8(text, end + CONTEXT_BYTES);
+            }
+        }
+        let start = joined.len();
+        joined.push_str(text);
+        ranges.push((start, joined.len(), i));
+    }
+    for (finding, mode) in stage.scan(&joined) {
+        let first = ranges.partition_point(|&(_, end, _)| end <= finding.start);
+        let mut taken = ranges[first..]
+            .iter()
+            .take_while(|&&(start, _, _)| start < finding.end)
+            .map(|&(_, _, i)| segments[i]);
+        let Some((key, text)) = taken.next() else {
+            continue;
+        };
+        let mut numbers = only_a_number(text);
+        let mut others = false;
+        for (other, text) in taken {
+            others |= other != key;
+            numbers &= only_a_number(text);
+        }
+        let mode = if numbers { Mode::Detect } else { mode };
+        let reported = |(f, m): &(Finding, Mode)| *m == mode && f.kind == finding.kind;
+        if others && !hits.iter().any(reported) {
+            hits.push((finding, mode));
+        }
+    }
+    joined.len()
+}
+
+/// The stretches of `segments` to join: each one `again`, with
+/// [`JOIN_CONTEXT_BYTES`] of what stands on either side.
+fn join_runs<K>(segments: &[(&K, &str)], again: &[bool]) -> Vec<Range<usize>> {
+    let mut joined = again.to_vec();
+    let mut spread = |order: &mut dyn Iterator<Item = usize>| {
+        let mut context = 0usize;
+        for i in order {
+            if again[i] {
+                context = JOIN_CONTEXT_BYTES;
+            } else if context > 0 {
+                joined[i] = true;
+                context = context.saturating_sub(segments[i].1.len());
+            }
+        }
+    };
+    spread(&mut (0..segments.len()));
+    spread(&mut (0..segments.len()).rev());
+    let mut at = 0;
+    joined
+        .chunk_by(|a, b| a == b)
+        .filter_map(|same| {
+            let run = at..at + same.len();
+            at = run.end;
+            same[0].then_some(run)
+        })
+        .collect()
+}
+
+/// Findings that take in at least two of `segments` with distinct keys `K`,
+/// whatever order they are read in: a secret or personal data split across
+/// fields, messages or a stream's texts.
 ///
-/// Each pass owns a dedicated streaming budget so large benign fields or
-/// contiguous sub-slices can never starve ordered pair detection, and all of
-/// them draw on `allowance`. A pass that cannot finish gives a
-/// `cross_segment_scan_limit_exceeded` finding (see
-/// [`CrossAllowance::limit_reached`]). Without detectors nothing is scanned.
-pub(super) fn scan_cross_segment_spans<K: PartialEq>(
+/// The texts are first judged joined, forwards and backwards. Every other
+/// order is found through the detectors' automata (`stitch`), which reads each
+/// text once and carries partial matches into the others. Both draw on
+/// `allowance`; if that runs out a `cross_segment_scan_limit_exceeded` finding
+/// is returned (see [`CrossAllowance::limit_reached`]). A stream's scan looks
+/// only at what its last one did not have. Without detectors nothing is
+/// scanned.
+pub(super) fn scan_cross_segment_spans<K: PartialEq + Hash>(
     stage: &Stage,
     segments: &[(K, &str, Cut)],
+    allowance: &mut CrossAllowance,
+) -> Vec<(Finding, Mode)> {
+    scan_reordered_spans(stage, segments, segments.len(), allowance)
+}
+
+/// The same where the segments from `reordered` on were read before, in
+/// another order, so they are joined again.
+pub(super) fn scan_reordered_spans<K: PartialEq + Hash>(
+    stage: &Stage,
+    segments: &[(K, &str, Cut)],
+    reordered: usize,
     allowance: &mut CrossAllowance,
 ) -> Vec<(Finding, Mode)> {
     if stage.is_empty() {
         return Vec::new();
     }
+    let nonempty = |(_, s, _): &&(K, &str, Cut)| !s.is_empty();
+    let reordered = segments[..reordered].iter().filter(nonempty).count();
     let (segs, cuts): (Vec<(&K, &str)>, Vec<Cut>) = segments
         .iter()
-        .filter(|(_, s, _)| !s.is_empty())
+        .filter(nonempty)
         .map(|(k, s, cut)| ((k, *s), *cut))
         .unzip();
-    if segs.len() < 2 {
+    if segs.len() < 2 || segs.iter().all(|(k, _)| *k == segs[0].0) {
         return Vec::new();
     }
-    let first_key = segs[0].0;
-    if !segs.iter().any(|(k, _)| *k != first_key) {
-        return Vec::new();
-    }
+    // A stream holds what it was sent before, and scans with each chunk: there
+    // the joins and each text's own run are paid for too.
+    let linear = allowance.seen.is_some();
+    let fresh = match &mut allowance.seen {
+        Some(seen) => seen.fresh(&segs, &cuts),
+        None => vec![true; segs.len()],
+    };
+    let again: Vec<bool> = fresh
+        .iter()
+        .enumerate()
+        .map(|(i, &fresh)| fresh || i >= reordered)
+        .collect();
 
-    const CHUNK_FLUSH_BYTES: usize = 64 * 1024;
-    const MAX_PAIRS_SCAN_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_CONTIG_SCAN_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_TRIPLES_SCAN_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_QUADS_SCAN_BYTES: usize = 8 * 1024 * 1024;
-    const BOUNDARY_SLICE_BYTES: usize = 512;
-    const PAIR_SLICE_BYTES: usize = 512;
-    const TRIPLE_SLICE_BYTES: usize = 128;
-    const QUAD_SLICE_BYTES: usize = 128;
-    const MAX_MID_BYTES: usize = 512;
-    const MAX_TRIPLE_MID_BYTES: usize = 128;
-    const MAX_QUAD_MID_BYTES: usize = 64;
-
-    struct BatchScanner<'a> {
-        /// Of each segment; empty: none is cut.
-        cuts: &'a [Cut],
-        batch: String,
-        ranges: Vec<(usize, usize, usize)>,
-        total_bytes: usize,
-        max_total_bytes: Option<usize>,
-        budget_exceeded: bool,
-        hits: Vec<(Finding, Mode)>,
-    }
-
-    impl<'a> BatchScanner<'a> {
-        fn new(max_total_bytes: Option<usize>, cuts: &'a [Cut]) -> Self {
-            Self {
-                cuts,
-                batch: String::with_capacity(CHUNK_FLUSH_BYTES.min(8192)),
-                ranges: Vec::new(),
-                total_bytes: 0,
-                max_total_bytes,
-                budget_exceeded: false,
-                hits: Vec::new(),
-            }
-        }
-
-        fn has_blocking_hit(&self) -> bool {
-            self.hits
-                .iter()
-                .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-        }
-
-        fn flush<K: PartialEq>(&mut self, stage: &Stage, segs: &[(&K, &str)]) {
-            if self.batch.is_empty() {
-                return;
-            }
-            for (f, mode) in stage.scan(&self.batch) {
-                let start_idx = self.ranges.partition_point(|&(_, e, _)| e <= f.start);
-                let mut first_touched: Option<&K> = None;
-                let mut crosses = false;
-                for &(s, e, seg_idx) in &self.ranges[start_idx..] {
-                    if s >= f.end {
-                        break;
-                    }
-                    if s < f.end && f.start < e {
-                        let k = segs[seg_idx].0;
-                        match first_touched {
-                            None => first_touched = Some(k),
-                            Some(prev) if prev != k => {
-                                crosses = true;
-                                break;
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-                // One of each kind is reported, however many there are.
-                if crosses
-                    && !self
-                        .hits
-                        .iter()
-                        .any(|(g, m)| *m == mode && g.kind == f.kind)
-                {
-                    self.hits.push((f, mode));
-                }
-            }
-            self.batch.clear();
-            self.ranges.clear();
-        }
-
-        fn push_seq<K: PartialEq>(
-            &mut self,
-            stage: &Stage,
-            segs: &[(&K, &str)],
-            seq: &[usize],
-            slice_limit: Option<usize>,
-        ) -> bool {
-            if self.has_blocking_hit() {
-                return false;
-            }
-            if seq.len() < 2 {
-                return true;
-            }
-            let end = seq.len() - 1;
-            let cut_inwards = |(pos, &i): (usize, &usize)| match self.cuts.get(i) {
-                Some(Cut::Start) => pos != 0,
-                Some(Cut::End) => pos != end,
-                _ => false,
-            };
-            if seq.iter().enumerate().any(cut_inwards) {
-                return true;
-            }
-            // Skip sequences whose segments all share the exact same key `K`.
-            let k0 = segs[seq[0]].0;
-            if !seq[1..].iter().any(|&idx| segs[idx].0 != k0) {
-                return true;
-            }
-            if let Some(cap) = self.max_total_bytes
-                && self.total_bytes >= cap
-            {
-                self.budget_exceeded = true;
-                return false;
-            }
-            let before = self.batch.len();
-            if !self.batch.is_empty() {
-                self.batch.push_str("\n\0\n");
-            }
-            let last = seq.len() - 1;
-            for (pos, &m) in seq.iter().enumerate() {
-                let text = segs[m].1;
-                let piece = match slice_limit {
-                    Some(limit) if pos == 0 => tail_bytes_utf8(text, limit),
-                    Some(limit) if pos == last => head_bytes_utf8(text, limit),
-                    _ => text,
-                };
-                let start = self.batch.len();
-                self.batch.push_str(piece);
-                let end = self.batch.len();
-                if end > start {
-                    self.ranges.push((start, end, m));
-                }
-            }
-            self.total_bytes = self
-                .total_bytes
-                .saturating_add(self.batch.len().saturating_sub(before));
-            if self.batch.len() >= CHUNK_FLUSH_BYTES {
-                self.flush(stage, segs);
-                if self.has_blocking_hit() {
-                    return false;
-                }
-            }
-            true
-        }
-    }
-
-    fn dedup_indices<K: PartialEq>(
-        segs: &[(&K, &str)],
-        cuts: &[Cut],
-        max_copies: usize,
-    ) -> Vec<usize> {
-        let mut seen: std::collections::HashMap<(&str, Cut), Vec<usize>> =
-            std::collections::HashMap::new();
-        let mut out = Vec::with_capacity(segs.len());
-        for (idx, (k, s)) in segs.iter().enumerate() {
-            let entry = seen.entry((*s, cuts[idx])).or_default();
-            if entry.len() < max_copies && !entry.iter().any(|&prev| segs[prev].0 == *k) {
-                entry.push(idx);
-                out.push(idx);
-            }
-        }
-        out
-    }
-
-    let n = segs.len();
-    let forward: Vec<usize> = (0..n).collect();
-    let reverse: Vec<usize> = (0..n).rev().collect();
     let mut hits = Vec::new();
-
-    // Pass 1: Unbounded full forward and reverse concatenations in their own
-    // pass so long multiline secrets (e.g. PEM blocks) are covered without
-    // consuming the bounded combinatorial budgets below.
-    let mut pass1 = BatchScanner::new(None, &[]);
-    pass1.push_seq(stage, &segs, &forward, None);
-    pass1.push_seq(stage, &segs, &reverse, None);
-    pass1.flush(stage, &segs);
-    allowance.scanned += pass1.total_bytes;
-    hits.extend(pass1.hits);
-    if hits
-        .iter()
-        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-    {
-        return hits;
+    let given = allowance.bytes.min(allowance.per_call);
+    let mut left = given;
+    let mut complete = true;
+    for run in join_runs(&segs, &again) {
+        if linear && !allowance.spent {
+            let bytes: usize = segs[run.clone()].iter().map(|(_, s)| s.len()).sum();
+            let Some(rest) = left.checked_sub(2 * bytes) else {
+                (left, complete) = (0, false);
+                break;
+            };
+            left = rest;
+        }
+        let forward: Vec<usize> = run.clone().collect();
+        let reverse: Vec<usize> = run.rev().collect();
+        judge(stage, &segs, &forward, None, &mut hits);
+        judge(stage, &segs, &reverse, None, &mut hits);
     }
 
-    if allowance.spent {
-        return hits;
-    }
-
-    // Pass 2 (n <= 5): Cover every permutation of length 2..=n (at most 320
-    // sequences) so arbitrary BTreeMap key ordering cannot hide non-contiguous
-    // splits across up to 5 sibling fields.
-    if n <= 5 {
-        let cap = allowance.every_pass.then_some(allowance.bytes);
-        let mut perm_scan = BatchScanner::new(cap, &cuts);
-        let mut perm: Vec<usize> = Vec::with_capacity(n);
-        let mut used = [false; 5];
-        fn visit_perms<K: PartialEq>(
-            n: usize,
-            used: &mut [bool; 5],
-            perm: &mut Vec<usize>,
-            f: &mut impl FnMut(&[usize]) -> bool,
-        ) -> bool {
-            if perm.len() >= 2 && !f(perm) {
-                return false;
-            }
-            if perm.len() == n {
-                return true;
-            }
-            for i in 0..n {
-                if !used[i] {
-                    used[i] = true;
-                    perm.push(i);
-                    let cont = visit_perms::<K>(n, used, perm, f);
-                    perm.pop();
-                    used[i] = false;
-                    if !cont {
-                        return false;
-                    }
+    if complete && !blocking(&hits) && !allowance.spent {
+        let mut judged = HashSet::new();
+        // Whether a finding of the detector's kind stands in `mode`.
+        let found = |hits: &[(Finding, Mode)], detector: usize, mode: Mode| {
+            hits.iter()
+                .any(|(f, m)| *m == mode && f.kind == stage.detectors[detector].0.name)
+        };
+        complete = stitch::stitch(
+            &stage.splits,
+            &segs,
+            &cuts,
+            &fresh,
+            linear,
+            &mut left,
+            |detector, order, end| {
+                let read = if judged.insert((order.to_vec(), end)) {
+                    CANDIDATE_BYTES + judge(stage, &segs, order, Some(end), &mut hits)
+                } else {
+                    0
+                };
+                // A record from numbers alone does not settle a detector
+                // that blocks or redacts: another split may be enforced.
+                let mode = stage.detectors[detector].1;
+                stitch::Judged {
+                    settled: found(&hits, detector, mode),
+                    numbers_recorded: mode != Mode::Detect && found(&hits, detector, Mode::Detect),
+                    done: blocking(&hits),
+                    read,
                 }
-            }
-            true
-        }
-        visit_perms::<K>(n, &mut used, &mut perm, &mut |seq| {
-            perm_scan.push_seq(stage, &segs, seq, Some(BOUNDARY_SLICE_BYTES))
-        });
-        perm_scan.flush(stage, &segs);
-        allowance.scanned += perm_scan.total_bytes;
-        if allowance.every_pass {
-            allowance.bytes = allowance.bytes.saturating_sub(perm_scan.total_bytes);
-        }
-        let perm_budget_exceeded = perm_scan.budget_exceeded;
-        hits.extend(perm_scan.hits);
-        if perm_budget_exceeded
-            && !hits
-                .iter()
-                .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-        {
-            hits.push(allowance.limit_reached(stage));
-        }
-        return hits;
+            },
+        );
     }
-
-    // Pass 3 (n > 5): All ordered pairs FIRST with a dedicated 4 MiB streaming
-    // budget over deduplicated segments (up to 2 distinct-key copies per unique
-    // string), failing closed if the pair budget itself is exhausted.
-    // Which segments may open, sit inside and close a sequence.
-    let opens = |idxs: &[usize]| -> Vec<usize> {
-        let open = |&i: &usize| cuts[i] != Cut::End;
-        idxs.iter().copied().filter(open).collect()
-    };
-    let closes = |idxs: &[usize]| -> Vec<usize> {
-        let close = |&i: &usize| cuts[i] != Cut::Start;
-        idxs.iter().copied().filter(close).collect()
-    };
-    let inside = |idxs: &[usize], longest: usize| -> Vec<usize> {
-        let fits = |&i: &usize| cuts[i] == Cut::No && segs[i].1.len() <= longest;
-        idxs.iter().copied().filter(fits).collect()
-    };
-
-    let pair_idxs = dedup_indices(&segs, &cuts, 2);
-    let pair_ends = closes(&pair_idxs);
-    let mut pair_scan = BatchScanner::new(Some(MAX_PAIRS_SCAN_BYTES.min(allowance.bytes)), &cuts);
-    'pairs: for &i in &opens(&pair_idxs) {
-        for &j in &pair_ends {
-            if i == j {
-                continue;
-            }
-            if !pair_scan.push_seq(stage, &segs, &[i, j], Some(PAIR_SLICE_BYTES)) {
-                break 'pairs;
-            }
-        }
-    }
-    pair_scan.flush(stage, &segs);
-    allowance.bytes = allowance.bytes.saturating_sub(pair_scan.total_bytes);
-    allowance.scanned += pair_scan.total_bytes;
-    let pair_budget_exceeded = pair_scan.budget_exceeded;
-    hits.extend(pair_scan.hits);
-    if hits
-        .iter()
-        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-    {
-        return hits;
-    }
-    if pair_budget_exceeded {
+    let drawn = given - left;
+    allowance.bytes = allowance.bytes.saturating_sub(drawn);
+    allowance.scanned = allowance.scanned.saturating_add(drawn);
+    if !complete && !blocking(&hits) {
         hits.push(allowance.limit_reached(stage));
-        return hits;
     }
-
-    // Pass 4: Contiguous forward and reverse sub-slices of length >= 3
-    // (length 2 pairs were already exhaustively covered in Pass 3).
-    let mut contig_scan =
-        BatchScanner::new(Some(MAX_CONTIG_SCAN_BYTES.min(allowance.bytes)), &cuts);
-    for order in [&forward, &reverse] {
-        'outer: for i in 0..n {
-            let mut mid_bytes = 0usize;
-            for j in (i + 2)..n {
-                if i == 0 && j == n - 1 {
-                    continue;
-                }
-                mid_bytes = mid_bytes.saturating_add(segs[order[j - 1]].1.len());
-                if mid_bytes > MAX_MID_BYTES {
-                    break;
-                }
-                if !contig_scan.push_seq(stage, &segs, &order[i..=j], Some(BOUNDARY_SLICE_BYTES)) {
-                    break 'outer;
-                }
-            }
-        }
-    }
-    contig_scan.flush(stage, &segs);
-    allowance.bytes = allowance.bytes.saturating_sub(contig_scan.total_bytes);
-    allowance.scanned += contig_scan.total_bytes;
-    let contig_budget_exceeded = contig_scan.budget_exceeded;
-    hits.extend(contig_scan.hits);
-    if hits
-        .iter()
-        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-    {
-        return hits;
-    }
-    if contig_budget_exceeded {
-        hits.push(allowance.limit_reached(stage));
-        return hits;
-    }
-
-    // Pass 5: Non-contiguous 3-field splits `[i, j, k]` over deduplicated
-    // segments (up to 3 distinct-key copies per unique string), failing closed
-    // if the triple budget is exhausted by benign padding.
-    let triple_idxs = dedup_indices(&segs, &cuts, 3);
-    let triple_mids = inside(&triple_idxs, MAX_TRIPLE_MID_BYTES);
-    let triple_ends = closes(&triple_idxs);
-    let mut triple_scan =
-        BatchScanner::new(Some(MAX_TRIPLES_SCAN_BYTES.min(allowance.bytes)), &cuts);
-    'triples: for &i in &opens(&triple_idxs) {
-        for &j in &triple_mids {
-            if j == i {
-                continue;
-            }
-            for &k in &triple_ends {
-                if k == i || k == j {
-                    continue;
-                }
-                if !triple_scan.push_seq(stage, &segs, &[i, j, k], Some(TRIPLE_SLICE_BYTES)) {
-                    break 'triples;
-                }
-            }
-        }
-    }
-    triple_scan.flush(stage, &segs);
-    allowance.bytes = allowance.bytes.saturating_sub(triple_scan.total_bytes);
-    allowance.scanned += triple_scan.total_bytes;
-    let triple_budget_exceeded = triple_scan.budget_exceeded;
-    hits.extend(triple_scan.hits);
-    if hits
-        .iter()
-        .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-    {
-        return hits;
-    }
-    if triple_budget_exceeded {
-        hits.push(allowance.limit_reached(stage));
-        return hits;
-    }
-
-    // Pass 6: Non-contiguous 4-field splits over deduplicated segments,
-    // failing closed if the quad budget is exhausted by benign padding.
-    let quad_idxs = dedup_indices(&segs, &cuts, 4);
-    let quad_mids = inside(&quad_idxs, MAX_QUAD_MID_BYTES);
-    let quad_ends = closes(&quad_idxs);
-    if quad_mids.len() >= 2 {
-        let mut quad_scan =
-            BatchScanner::new(Some(MAX_QUADS_SCAN_BYTES.min(allowance.bytes)), &cuts);
-        'quads: for &a in &opens(&quad_idxs) {
-            for &b in &quad_mids {
-                if b == a {
-                    continue;
-                }
-                for &c in &quad_mids {
-                    if c == a || c == b {
-                        continue;
-                    }
-                    for &d in &quad_ends {
-                        if d == a || d == b || d == c {
-                            continue;
-                        }
-                        if !quad_scan.push_seq(stage, &segs, &[a, b, c, d], Some(QUAD_SLICE_BYTES))
-                        {
-                            break 'quads;
-                        }
-                    }
-                }
-            }
-        }
-        quad_scan.flush(stage, &segs);
-        allowance.bytes = allowance.bytes.saturating_sub(quad_scan.total_bytes);
-        allowance.scanned += quad_scan.total_bytes;
-        let quad_budget_exceeded = quad_scan.budget_exceeded;
-        hits.extend(quad_scan.hits);
-        if hits
-            .iter()
-            .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
-        {
-            return hits;
-        }
-        if quad_budget_exceeded {
-            hits.push(allowance.limit_reached(stage));
-            return hits;
-        }
-    }
-
     hits
 }
 
@@ -742,56 +663,6 @@ pub(super) fn trim_rolling_tail(buf: &mut String, max_chars: usize) {
         let drop_chars = char_count - max_chars;
         if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
             buf.drain(..byte_idx);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_calls_for_a_request_share_one_allowance() {
-        let config: super::super::LlmConfig = toml::from_str("").unwrap();
-        let input: super::super::StageConfig = toml::from_str("secrets = \"detect\"").unwrap();
-        let stage = Stage::compile(&input, &config, super::super::Scope::Input).unwrap();
-        // Short texts, few enough for one call to finish within its passes.
-        let texts: Vec<String> = (0..16).map(|i| format!("short message {i}")).collect();
-        let segments: Vec<(usize, &str, Cut)> = texts
-            .iter()
-            .enumerate()
-            .map(|(i, text)| (i, text.as_str(), Cut::No))
-            .collect();
-
-        let mut allowance = CrossAllowance::request();
-        let mut used = Vec::new();
-        let mut limits = 0;
-        for _ in 0..500 {
-            let before = allowance.bytes;
-            let hits = scan_cross_segment_spans(&stage, &segments, &mut allowance);
-            used.push(before - allowance.bytes);
-            limits += hits.len();
-        }
-        assert!(used[0] > 1 << 20 && used[0] < 8 << 20, "{}", used[0]);
-        // The first call past the allowance says so; later ones scan nothing
-        // more than their texts joined whole.
-        assert!(allowance.spent);
-        assert_eq!(limits, 1);
-        assert_eq!(used.iter().sum::<usize>(), CROSS_SCAN_BYTES);
-        assert!(used[used.len() - 100..].iter().all(|&bytes| bytes == 0));
-
-        // A stream's calls are per chunk: each event adds to its allowance,
-        // and without new events it runs out like a request's.
-        let mut stream = CrossAllowance::stream();
-        for _ in 0..100 {
-            stream.event();
-            stream.event();
-            assert!(scan_cross_segment_spans(&stage, &segments, &mut stream).is_empty());
-        }
-        assert!(!stream.spent);
-        while !stream.spent {
-            scan_cross_segment_spans(&stage, &segments, &mut stream);
-            assert!(stream.scanned < 1 << 30);
         }
     }
 }
