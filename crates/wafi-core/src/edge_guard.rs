@@ -146,7 +146,7 @@ pub async fn edge_guard(
 pub(crate) struct GuardPass {
     pub(crate) req: Request,
     pub(crate) site: Option<Arc<crate::sites::Site>>,
-    route: RouteMatch,
+    pub(crate) route: RouteMatch,
     pub(crate) ctx: RequestContext,
     pub(crate) policy: Arc<crate::security::policy::Policy>,
     pub(crate) api: Option<Arc<crate::api::SiteApi>>,
@@ -1147,7 +1147,7 @@ async fn guarded_inner(
             // operation the request is held to.
             let reading = match spec.selector(req.method().as_str(), &path) {
                 Some(selector) => {
-                    let limit = site.as_ref().map_or(0, |s| s.max_body_bytes);
+                    let limit = site.as_ref().map_or(0, |s| s.body_limit(route));
                     let budget = if tap {
                         &app.tap.bodies
                     } else {

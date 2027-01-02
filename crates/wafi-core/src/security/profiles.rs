@@ -1270,6 +1270,16 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                     site.name
                 );
             }
+            for route in &site.routes {
+                if let Some(limit) = route.max_body_bytes {
+                    ensure!(
+                        limit <= max,
+                        "site {}, route {}: max_body_bytes = {limit} is above the floor's {max}",
+                        site.name,
+                        route.path
+                    );
+                }
+            }
         }
     }
     // The leak scan needs no WAF.
@@ -1455,6 +1465,21 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         resolved.kind,
         resolved.profile
     );
+    // The body limit is gateway.toml's: the route's, else the site's.
+    if let Some(scope) = &resolved.scope
+        && let Some(site) = config.sites.iter().find(|s| s.name == *scope.site)
+    {
+        let route = site
+            .routes
+            .iter()
+            .find(|r| Some(r.path.as_str()) == scope.route.as_deref());
+        let (limit, from) = match (route.and_then(|r| r.max_body_bytes), site.max_body_bytes) {
+            (Some(limit), _) => (limit, "the route's"),
+            (None, Some(limit)) => (limit, "the site's"),
+            (None, None) => (config.max_body_bytes, "gateway.toml's"),
+        };
+        let _ = writeln!(out, "  max_body_bytes = {limit}    # {from}");
+    }
     let p = &resolved.waf.profile;
     let line = |out: &mut String, key: &str, value: String| {
         let _ = writeln!(out, "  {key} = {value}    # {}", resolved.source(key));

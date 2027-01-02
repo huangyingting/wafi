@@ -479,9 +479,11 @@ pub async fn completions(
     let authority = request_uri.authority().map(|a| a.as_str().to_owned());
     let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
-    let limit = site
-        .as_ref()
-        .map_or(app.config.max_body_bytes, |s| s.max_body_bytes);
+    let route = site.as_ref().map(|s| wafi_core::sites::route_of(s, &req));
+    let limit = match (&site, route) {
+        (Some(site), Some(route)) => site.body_limit(route),
+        _ => app.config.max_body_bytes,
+    };
     // The concurrency slot first: a body is read only for a request that may
     // run.
     let slot = match llm.limiter.slot(&key) {
@@ -494,6 +496,12 @@ pub async fn completions(
     let (body, _body_memory) = match timeout(body_timeout, read).await {
         Ok(Ok(read)) => read,
         Ok(Err(BodyReadError::Body)) => {
+            if let (Some(site), Some(route)) = (&site, route) {
+                let uri = &request_uri;
+                let scope = site.scope_of(route);
+                let event = SecurityEvent::body_limit(&ctx, &method, uri, &headers, scope, limit);
+                app.security.refused(event, ip, false).await;
+            }
             return reject(
                 fin,
                 StatusCode::PAYLOAD_TOO_LARGE,

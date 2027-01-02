@@ -471,7 +471,7 @@ your baseline:
 mode = "detect"                 # the least waf.mode (and waf.crs.mode, where the CRS is loaded) of any scope; default "off"
 crs_classes = ["protocol"]      # CRS classes every scope where the WAF runs keeps (911, 920, 921); default none
 rules = ["200002-200016"]       # rules no such scope turns off or excludes a target from (the default)
-max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
+max_body_bytes = 10485760       # no site or route in gateway.toml accepts larger bodies; default unset
 # raw_body = false             # no attachment reads bodies as raw files (Uploads and raw bodies)
 # block_at = "medium"          # no attachment blocks on High findings only; unset, "high" only while mode < "block"
 # api_kinds = false            # no API contract's field kind lowers a finding (docs/security/api-contract.md)
@@ -534,7 +534,7 @@ admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the adm
 health_listen = "0.0.0.0:9102"         # optional: GET /health for DNS failover probes (Operations)
 request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
 request_log_sample = 1.0               # share of unremarkable requests logged (Logs and metrics over OTLP)
-max_body_bytes = 1048576               # request body limit (1 MiB); a site may set its own
+max_body_bytes = 1048576               # request body limit (1 MiB); a site or route may set its own
 http3 = false                          # also HTTP/3 on UDP at `listen` (needs [tls])
 trust_loopback_forwarded_for = false   # take X-Forwarded-For from a proxy on the same host
 
@@ -799,6 +799,11 @@ health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails
   path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
   root = "/srv/assets"
 
+  [[sites.routes]]             # large uploads on one path; the site keeps its limit
+  path = "/upload/"
+  upstreams = ["http://127.0.0.1:3000"]
+  max_body_bytes = 104857600   # 100 MiB (Body limits, below)
+
   [[sites.routes]]             # the LLM API on this site's hosts
   path = "/ai/"
   kind = "llm"
@@ -857,6 +862,20 @@ and so does its response cache (one entry for every spelling of a path;
 `path_regex`) are as written (start one with `(?i)`). Lists of paths
 exempt from authentication (`forward_auth.exclude_paths`, `auth`'s) stay
 as written: another case is authenticated.
+
+**Body limits.** A request body may be at most the route's `max_body_bytes`,
+else the site's, else the global one. Above it the gateway answers 413 and
+records a `body_limit` security event (site and route). Nothing above the
+limit is forwarded, and a body the gateway inspects is inspected whole.
+Raise it on the upload route alone, and check:
+
+* an inspected body is held in memory within
+  `edge.max_buffered_body_bytes` (503 when that is full; `check` warns about
+  a limit above it);
+* it must arrive within `edge.body_read_timeout_ms` when inspected;
+* a compressed body is held to the same limit as it decodes;
+* with antivirus, clamd's `StreamMaxLength` must be at least as large, or it
+  refuses the file.
 
 Each route is served by its `kind`: `proxy` (its `upstreams`), `static`
 (its `root`), or a module's (`llm`: the LLM API, in wafi-gateway only;
@@ -1024,7 +1043,7 @@ with `content-type: application/grpc`):
   and path. Messages are binary (protobuf): with the security policy's
   `[sites.<name>.api.grpc]` the gateway's gRPC inspection reads them (methods, descriptor set, wire limits) and gives
   their text fields to the WAF (`GRPC_FIELDS`, below under APIs); without
-  it the WAF does not read them. Each is limited to `max_body_bytes`: a
+  it the WAF does not read them. Each is limited to the route's `max_body_bytes`: a
   larger one ends the call with `RESOURCE_EXHAUSTED`.
 * Refusals come in gRPC's form (HTTP 200, `grpc-status` and
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
@@ -2153,7 +2172,8 @@ so the order is always right:
 
 1. its engine settings (`crates/wafi-core/waf/engine.conf`: body
    processors, the body-error rules 200002–200016) and
-   `SecRequestBodyLimit`, set to the largest `max_body_bytes` of any site;
+   `SecRequestBodyLimit`, set to the largest `max_body_bytes` of any site or
+   route (each route's own limit applies first);
 2. the CRS's `crs-setup.conf.example`;
 3. the presets of the policy's profiles: their tuning (paranoia level,
    threshold, removed rules, exclusions, allowed methods and content
@@ -2634,7 +2654,8 @@ at the price of the target that served it: `cost` in the request log and in
 price add nothing. There are no spending limits: quotas are in requests and
 tokens.
 
-**Request bodies.** A body is limited to the site's `max_body_bytes` (413).
+**Request bodies.** A body is limited to the route's `max_body_bytes`, else
+the site's (413, [Body limits](#sites)).
 The caller's concurrency slot is taken before the body is read, so a request
 over `max_concurrency` gets 429 at once. Bodies count against
 `[edge] max_buffered_body_bytes` until the backend answers; when that budget
@@ -3552,8 +3573,8 @@ refused at load).
   some as SQL injection (942100, libinjection). Protobuf, MessagePack,
   CBOR, images and audio are refused the same way under `"waf"`, and a
   binary message over `SecRequestBodyLimit` (the largest `max_body_bytes`
-  of any site, 1 MiB by default) is refused as a too-large body, as text
-  is.
+  of any site or route, 1 MiB by default) is refused as a too-large body, as
+  text is.
 - **Why valid UTF-8 is always judged.** The opcode is the client's claim.
   Before `binary` existed (until 2026-12-29), binary messages were never
   judged, so a client could

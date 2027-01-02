@@ -448,6 +448,8 @@ pub struct ProxyRoute {
     pub path_case: PathCase,
     /// What its requests are worth when overload sheds.
     pub priority: crate::overload::Priority,
+    /// The largest request body it takes: its own, else its site's.
+    pub max_body_bytes: usize,
 }
 
 /// A site's page named by `setting`, read.
@@ -756,6 +758,14 @@ impl Site {
         self.kind == SiteKind::TAP
     }
 
+    /// The largest request body of a route resolved: the route's, else the
+    /// site's.
+    #[inline]
+    pub fn body_limit(&self, route: RouteMatch) -> usize {
+        self.route_at(route)
+            .map_or(self.max_body_bytes, |r| r.max_body_bytes)
+    }
+
     /// The scope of a route resolved.
     #[inline]
     pub fn scope_of(&self, route: RouteMatch) -> &ScopeKey {
@@ -1000,6 +1010,10 @@ impl Sites {
                     .unwrap_or_default();
                 Ok(ProxyRoute {
                     priority: route.and_then(|r| r.priority).unwrap_or(site.priority),
+                    max_body_bytes: route
+                        .and_then(|r| r.max_body_bytes)
+                        .or(site.max_body_bytes)
+                        .unwrap_or(config.max_body_bytes),
                     prefix: prefix.into(),
                     kind,
                     scope,

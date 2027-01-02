@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderValue, StatusCode, header};
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::reqlog::RequestRecord;
@@ -19,7 +19,7 @@ use crate::scope::ScopeKey;
 use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::security::logins::LoginRequest;
-use crate::sites::{RouteMatch, Site};
+use crate::sites::{ProxyRoute, RouteMatch, Site};
 use crate::upload;
 use crate::waf::{Mode, RequestHead};
 
@@ -77,6 +77,25 @@ fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
         resp.headers_mut().insert(header::RETRY_AFTER, v);
     }
     resp
+}
+
+/// Refuse (413) a body over the route's `max_body_bytes`, and record it.
+async fn refuse_body_size(
+    app: &App,
+    site: &Site,
+    ctx: &mut RequestContext,
+    (method, uri, headers): (&wafi_http_types::Method, &wafi_http_types::Uri, &HeaderMap),
+    route: &ProxyRoute,
+    upstream: Option<&str>,
+    log: Logged,
+) -> Response {
+    crate::edge_guard::ensure_request_id(ctx);
+    let limit = route.max_body_bytes;
+    let scope = &route.scope;
+    let event = SecurityEvent::body_limit(ctx, method.as_str(), uri, headers, scope, limit);
+    app.security.refused(event, ctx.ip, false).await;
+    log.finish(app, site, 413, upstream, "rejected:body_too_large");
+    status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
 }
 
 /// Lets the upstream's 103 Early Hints reach the client, where the site
@@ -519,9 +538,12 @@ async fn handle_inner(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
-    if declared.is_some_and(|len| len > site.max_body_bytes) {
-        log.finish(&app, &site, 413, None, "rejected:body_too_large");
-        return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    if declared.is_some_and(|len| len > route.max_body_bytes) {
+        let head = (req.method(), req.uri(), req.headers());
+        return Box::pin(refuse_body_size(
+            &app, &site, &mut ctx, head, route, None, log,
+        ))
+        .await;
     }
 
     // Start the total request deadline before route bulkhead queuing so queue
@@ -609,7 +631,7 @@ async fn handle_inner(
             endpoint,
             &parts.headers,
             unread,
-            site.max_body_bytes,
+            route.max_body_bytes,
             wait,
         ))
         .await;
@@ -659,7 +681,7 @@ async fn handle_inner(
             while let Some(item) = data_stream.next().await {
                 let chunk = item.map_err(|_| ReadErr::Io)?;
                 let next_len = buf.len().saturating_add(chunk.len());
-                if next_len > site.max_body_bytes {
+                if next_len > route.max_body_bytes {
                     return Err(ReadErr::TooLarge);
                 }
                 if next_len > mem_permit.reserved()
@@ -675,8 +697,11 @@ async fn handle_inner(
         match read_res {
             Ok(Ok(())) => {}
             Ok(Err(ReadErr::TooLarge)) => {
-                log.finish(&app, &site, 413, None, "rejected:body_too_large");
-                return status(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                let head = (&parts.method, &parts.uri, &parts.headers);
+                return Box::pin(refuse_body_size(
+                    &app, &site, &mut ctx, head, route, None, log,
+                ))
+                .await;
             }
             Ok(Err(ReadErr::MemoryBudget)) => {
                 app.metrics
@@ -708,19 +733,26 @@ async fn handle_inner(
         let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
         // A full decode queue sheds the request: the body could not be
         // inspected.
-        let decoding =
-            match decode_offloaded(&app, &site, &parts.headers, &bytes, &app.body_budget, ip).await
-            {
-                Ok(decoding) => decoding,
-                Err(crate::compute::Busy(_)) => {
-                    app.metrics
-                        .bulkhead_rejected
-                        .with_label_values(&[site.name.as_str(), "decode_pool"])
-                        .inc();
-                    log.finish(&app, &site, 503, None, "rejected:decode_busy");
-                    return shed_503(1, "gateway busy");
-                }
-            };
+        let decoding = match decode_offloaded(
+            &app,
+            route.max_body_bytes,
+            &parts.headers,
+            &bytes,
+            &app.body_budget,
+            ip,
+        )
+        .await
+        {
+            Ok(decoding) => decoding,
+            Err(crate::compute::Busy(_)) => {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "decode_pool"])
+                    .inc();
+                log.finish(&app, &site, 503, None, "rejected:decode_busy");
+                return shed_503(1, "gateway busy");
+            }
+        };
         let inspected = match decoding {
             Ok((None, _)) => bytes.clone(),
             Ok((Some(decoded), dp)) => {
@@ -894,13 +926,19 @@ async fn handle_inner(
         (None, Some(body)) => {
             let (body, state) = upload::Upload::new(wafi_http_types::body::util::Limited::new(
                 body,
-                site.max_body_bytes,
+                route.max_body_bytes,
             ));
             upload = Some(state);
             Some(Body::new(body))
         }
         _ => None,
     };
+
+    // For the record of a streamed body over the limit.
+    let agent = streaming
+        .is_some()
+        .then(|| parts.headers.get(header::USER_AGENT).cloned())
+        .flatten();
 
     // Pick upstream(s) BEFORE mutating `parts.headers` in place so LB policies
     // (cookie, header, ip_hash) always see the client's original headers.
@@ -1593,6 +1631,20 @@ async fn handle_inner(
                     "upstream closed the request",
                     "upstream_error",
                 ));
+                if code == StatusCode::PAYLOAD_TOO_LARGE {
+                    // The headers may be the upstream's by now: only what
+                    // the client sent is recorded.
+                    let mut sent = HeaderMap::new();
+                    if let Some(agent) = agent {
+                        sent.insert(header::USER_AGENT, agent);
+                    }
+                    let head = (&parts.method, &parts.uri, &sent);
+                    let base = Some(upstream.base.as_str());
+                    return Box::pin(refuse_body_size(
+                        &app, &site, &mut ctx, head, route, base, log,
+                    ))
+                    .await;
+                }
                 log.finish(&app, &site, code.as_u16(), Some(&upstream.base), outcome);
                 return status(code, text);
             }

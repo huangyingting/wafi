@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
 use wafi_core::App;
-use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
+use wafi_core::config::{Circuit, Config, Edge, Site, SiteKind, SiteRoute, Timeouts, Tls};
 use wafi_core::ext::Gateway;
 use wafi_core::public_router;
 use wafi_core::waf::WafConfig;
@@ -742,6 +742,11 @@ struct Http3 {
 /// A gateway serving HTTPS and HTTP/3, the WAF blocking, its policy
 /// blocking `/blocked`.
 async fn start_h3() -> Http3 {
+    start_h3_with(|_| {}).await
+}
+
+/// [`start_h3`] with `change` made to its configuration.
+async fn start_h3_with(change: impl FnOnce(&mut Config)) -> Http3 {
     let dir = wafi_common::scratch::Scratch::dir("wafi-h3-edge");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -764,6 +769,7 @@ async fn start_h3() -> Http3 {
     )
     .unwrap();
     cfg.security.policy_file = Some(policy);
+    change(&mut cfg);
     let running = start(cfg).await;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp = socket.local_addr().unwrap();
@@ -782,6 +788,59 @@ async fn start_h3() -> Http3 {
         udp,
         cert: generated.cert.der().clone(),
         _dir: dir,
+    }
+}
+
+/// A route's `max_body_bytes` holds over HTTP/3 too, where no length need
+/// be declared.
+#[tokio::test]
+async fn a_routes_body_limit_holds_over_http3() {
+    let upstream = {
+        let router = wafi_http::router::Router::new()
+            .fallback(|body: bytes::Bytes| async move { body.len().to_string() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+        format!("http://{addr}")
+    };
+    let h3s = start_h3_with(|config| {
+        config.sites = vec![Site {
+            name: "app".into(),
+            hosts: vec!["localhost".into()],
+            kind: SiteKind::proxy(),
+            max_body_bytes: Some(4 << 10),
+            upstreams: vec![upstream.clone()],
+            routes: vec![SiteRoute {
+                path: "/upload/".into(),
+                upstreams: vec![upstream.clone()],
+                max_body_bytes: Some(32 << 10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+    })
+    .await;
+    let mut h3 = h3_client(h3s.cert.clone(), h3s.udp).await.unwrap();
+    for (path, size, status) in [
+        ("/upload/a", 20_000, 200),
+        ("/upload/a", 40_000, 413),
+        ("/other", 5_000, 413),
+    ] {
+        let request = http1::Request::post(format!("https://localhost:{}{path}", h3s.udp.port()))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(())
+            .unwrap();
+        let mut stream = h3.send_request(request).await.unwrap();
+        // A refusal may end the stream while the body is still going.
+        let body = bytes::Bytes::from(format!("q={}", "a ".repeat(size / 2)));
+        if stream.send_data(body).await.is_ok() {
+            stream.finish().await.ok();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{path} {size}");
     }
 }
 

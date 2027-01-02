@@ -183,6 +183,54 @@ fn waf_test_shows_what_the_rules_make_of_a_request() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn check_reports_body_limits_by_route() {
+    let dir = temp_dir();
+    let d = dir.display().to_string();
+    let site =
+        "[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n";
+    let route = "[[sites.routes]]\npath = \"/upload/\"\nupstreams = [\"http://127.0.0.1:9\"]\nmax_body_bytes = 536870912\n";
+    let (ok, out) = check(&dir, &format!("{site}{route}"));
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("site app route /upload/: request bodies up to 536870912 bytes")
+            && out.contains("above edge.max_buffered_body_bytes (268435456)"),
+        "{out}"
+    );
+    let explain = |path: &str| {
+        let out = Command::new(BIN)
+            .args(["check", "--config"])
+            .arg(dir.join("edge.toml"))
+            .args(["--explain", "app.test", path])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let out = explain("/upload/a");
+    assert!(
+        out.contains("max_body_bytes = 536870912    # the route's"),
+        "{out}"
+    );
+    let out = explain("/");
+    assert!(
+        out.contains("max_body_bytes = 1048576    # gateway.toml's"),
+        "{out}"
+    );
+    // The floor holds for a route's limit too.
+    std::fs::write(
+        dir.join("security.toml"),
+        "[floor]\nmax_body_bytes = 2097152\n",
+    )
+    .unwrap();
+    let policy = format!("[security]\npolicy_file = \"{d}/security.toml\"\n");
+    let (ok, out) = check(&dir, &format!("{policy}{site}{route}"));
+    assert!(
+        !ok && out.contains("route /upload/: max_body_bytes = 536870912 is above the floor's"),
+        "{out}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Running(Child);
 
 impl Drop for Running {

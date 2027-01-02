@@ -101,7 +101,7 @@ fn count(gw: &Gateway, site: &Site, outcome: &str) {
 /// A mirrored request's body, as far as it was read.
 enum Read {
     Whole(Bytes, Option<MemoryPermit>),
-    /// Over the site's `max_body_bytes`: refused inline before its body.
+    /// Over the route's `max_body_bytes`: refused inline before its body.
     TooLarge,
 }
 
@@ -119,7 +119,8 @@ async fn read_body(
     parts: &Parts,
     body: wafi_http::Body,
 ) -> Result<Read, Unread> {
-    let limit = site.max_body_bytes;
+    // The route the guard will resolve: rewrites have run already.
+    let limit = site.body_limit(site.resolve(parts.uri.path()));
     let declared = parts
         .headers
         .get(header::CONTENT_LENGTH)

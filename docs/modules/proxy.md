@@ -231,8 +231,9 @@ gateway sets or removes is also removed in its `_` spellings
 
 A body is read into memory only when something must look at it: the WAF,
 antivirus, an API contract or GraphQL check, or a login endpoint. Otherwise
-it streams straight to the upstream, cut off at the site's
-`max_body_bytes`.
+it streams straight to the upstream, cut off at the route's (else the
+site's) `max_body_bytes`. Either way a body over it gets 413 and a
+`body_limit` security event.
 
 | | Buffered | Streamed |
 | --- | --- | --- |
@@ -487,7 +488,7 @@ site's):
 | `mirror = { upstream, percent, max_in_flight, max_body_bytes, forward_credentials }` | off; 100, 64, 64 KiB, `false` |
 | `forward_auth = { url, copy_headers, exclude_paths, timeout_ms }` (site only) | off; timeout 5000 |
 | `upstream_auth`, `upstream_tls`, `origin_auth` (site only) | off |
-| `headers`, `cors`, `redirects`, `rewrites`, `path_case`, `max_body_bytes` | none; `sensitive`; the global limit |
+| `headers`, `cors`, `redirects`, `rewrites`, `path_case`, `max_body_bytes` (a route may set its own) | none; `sensitive`; the global limit |
 
 Global settings:
 

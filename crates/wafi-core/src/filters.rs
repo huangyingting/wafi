@@ -31,6 +31,7 @@ use crate::ext::{Filter, FilterContext, Principal, SiteHandler};
 use crate::mode::Mode;
 use crate::scope::ScopeKey;
 use crate::security::RequestContext;
+use crate::security::audit::SecurityEvent;
 use crate::sites::Site;
 use crate::waf::{RequestHead, Waf, WafWireHeaders};
 
@@ -48,12 +49,14 @@ where
     Fut: std::future::Future<Output = Response>,
 {
     let ctx = crate::edge_guard::context(app, peer, &req);
+    let route = crate::sites::route_of(site, &req);
+    let limit = site.body_limit(route);
     let filter_ctx = FilterContext {
         request_id: ctx.request_id.clone(),
         client: SocketAddr::new(ctx.ip, peer.port()),
         site: site.name.clone(),
         principal: req.extensions().get::<Principal>().map(|p| p.id.clone()),
-        max_body_bytes: site.max_body_bytes,
+        max_body_bytes: limit,
         scheme: if app.config.tls.is_some() {
             "https"
         } else {
@@ -76,14 +79,24 @@ where
     let mut _body_memory = None;
     let mut buffered = if wants_body {
         let body = std::mem::take(&mut body);
-        let limit = Duration::from_millis(app.config.edge.body_read_timeout_ms);
-        let read = app.body_budget.read_body(body, site.max_body_bytes);
-        match tokio::time::timeout(limit, read).await {
+        let wait = Duration::from_millis(app.config.edge.body_read_timeout_ms);
+        let read = app.body_budget.read_body(body, limit);
+        match tokio::time::timeout(wait, read).await {
             Ok(Ok((bytes, permit))) => {
                 _body_memory = Some(permit);
                 Some(bytes)
             }
             Ok(Err(BodyReadError::Body)) => {
+                let method = parts.method.as_str();
+                let event = SecurityEvent::body_limit(
+                    &ctx,
+                    method,
+                    &parts.uri,
+                    &parts.headers,
+                    site.scope_of(route),
+                    limit,
+                );
+                app.security.refused(event, ctx.ip, false).await;
                 return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
             }
             Ok(Err(BodyReadError::Budget)) => {

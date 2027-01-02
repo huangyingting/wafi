@@ -17,26 +17,25 @@ use crate::security::audit::SecurityEvent;
 use crate::tap::Outcome;
 use crate::waf::Mode;
 
-/// A body over the site's `max_body_bytes`, which inline is refused (413)
+/// A body over the route's `max_body_bytes`, which inline is refused (413)
 /// before it is read.
 pub(crate) async fn refuse_tapped_size(app: &Arc<App>, pass: GuardPass) -> Outcome {
     let GuardPass {
-        req, site, mut ctx, ..
+        req,
+        site,
+        route,
+        mut ctx,
+        ..
     } = pass;
     let Some(site) = site else {
         return Outcome::Error;
     };
     let log = request_log(app, &mut ctx, &req, req.uri().path());
     crate::edge_guard::ensure_request_id(&mut ctx);
-    let event = SecurityEvent::new(
-        &ctx,
-        req.method().as_str(),
-        req.uri(),
-        req.headers(),
-        "block",
-        "body_limit",
-        413,
-    );
+    let (method, uri) = (req.method().as_str(), req.uri());
+    let scope = site.scope_of(route);
+    let limit = site.body_limit(route);
+    let event = SecurityEvent::body_limit(&ctx, method, uri, req.headers(), scope, limit);
     app.security.refused(event, ctx.ip, false).await;
     log.finish(app, &site, 413, None, "rejected:body_too_large");
     Outcome::WouldBlock
@@ -52,10 +51,10 @@ pub(crate) async fn judge_tapped(
     let GuardPass {
         req,
         site,
+        route,
         mut ctx,
         policy,
         api,
-        ..
     } = pass;
     let Some(site) = site else {
         return Outcome::Error;
@@ -104,7 +103,16 @@ pub(crate) async fn judge_tapped(
             || graphql_guard.is_some())
     {
         let offload = crate::tap::offload_ip(&ctx);
-        match decode_offloaded(app, &site, &parts.headers, &body, &app.tap.bodies, offload).await {
+        match decode_offloaded(
+            app,
+            site.body_limit(route),
+            &parts.headers,
+            &body,
+            &app.tap.bodies,
+            offload,
+        )
+        .await
+        {
             Ok(Ok((None, _))) => inspected = body.clone(),
             Ok(Ok((Some(decoded), permit))) => {
                 inspected = Bytes::from(decoded);

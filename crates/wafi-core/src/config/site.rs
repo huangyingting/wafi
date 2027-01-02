@@ -257,6 +257,8 @@ pub struct SiteRoute {
     pub retries: Option<Retries>,
     /// Instead of the site's.
     pub priority: Option<crate::overload::Priority>,
+    /// Instead of the site's `max_body_bytes`, for this route's requests.
+    pub max_body_bytes: Option<usize>,
     /// Instead of the site's.
     pub mirror: Option<Mirror>,
     pub timeouts: Option<RouteTimeouts>,

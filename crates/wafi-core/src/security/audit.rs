@@ -606,6 +606,23 @@ impl SecurityEvent {
         }
     }
 
+    /// A request refused (413) for a body over `limit`, the
+    /// `max_body_bytes` of the site or route `scope` names.
+    pub fn body_limit(
+        ctx: &RequestContext,
+        method: &str,
+        uri: &Uri,
+        headers: &HeaderMap,
+        scope: &crate::scope::ScopeKey,
+        limit: usize,
+    ) -> Self {
+        let mut event = Self::new(ctx, method, uri, headers, "block", "body_limit", 413)
+            .detail(format!("body over max_body_bytes ({limit})"));
+        event.site = Some(scope.site.to_string());
+        event.route = scope.route.as_deref().map(str::to_string);
+        event
+    }
+
     pub fn rule(mut self, rule: impl Into<String>) -> Self {
         self.rule = Some(rule.into());
         self

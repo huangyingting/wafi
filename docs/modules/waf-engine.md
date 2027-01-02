@@ -103,7 +103,7 @@ all threads; a transaction holds only per-request state.
 fixed order, so that operators cannot get the order wrong:
 
 1. built-in engine settings (`engine.conf`) and `SecRequestBodyLimit`, set
-   to the largest `max_body_bytes` of any site;
+   to the largest `max_body_bytes` of any site or route;
 2. the CRS `crs-setup.conf.example`;
 3. what the security policy generates: the presets, rules for the field
    kinds an API contract declares, response-inspection directives and virtual
@@ -178,8 +178,9 @@ sequenceDiagram
 
 Details worth knowing:
 
-- The body is **buffered completely** before phase 2, up to the
-  `max_body_bytes` limit (1 MiB by default; larger bodies get 413). Compressed
+- The body is **buffered completely** before phase 2, up to the route's
+  (else the site's) `max_body_bytes` (1 MiB by default; larger bodies get 413
+  and a `body_limit` event). Compressed
   bodies are inspected decompressed.
 - A body of `edge.waf_offload_bytes` (16 KiB) or more is inspected on a
   separate compute thread pool, so a long inspection does not stall other
@@ -559,7 +560,8 @@ their own rule languages or managed rule sets.
   and functions, and a handful of Coraza profile differences
   ([feature-parity.md](../waf/feature-parity.md)).
 - **Buffered bodies.** Phase 2 needs the whole body, so inspecting large
-  uploads costs memory up to `max_body_bytes` per request.
+  uploads costs memory up to the route's `max_body_bytes` per request; raise
+  it on the upload route alone.
 - **Bounded collections** can drop a counter under a flood of new keys.
 - **Redis sharing is eventual**: a threshold can be exceeded by what arrives
   within one sync interval.

@@ -129,13 +129,14 @@ pub(super) fn decode_body(
     )
 }
 
-/// `bytes` decoded for inspection within `budget`, on the compute pool under
+/// `bytes` decoded for inspection within `budget` to at most `limit` (the
+/// route's `max_body_bytes`), on the compute pool under
 /// `ip`'s share when its Content-Encoding takes large inspections
 /// (`edge.waf_offload_bytes`): inflating a decompression bomb up to the limit
 /// on a core's event loop stalled every connection of that core.
 pub(super) async fn decode_offloaded(
     app: &App,
-    site: &Site,
+    limit: usize,
     headers: &HeaderMap,
     bytes: &Bytes,
     budget: &Arc<crate::bulkhead::MemoryBudget>,
@@ -144,16 +145,10 @@ pub(super) async fn decode_offloaded(
     let codings = crate::coding::codings(headers);
     let ratio = app.config.edge.max_decompression_ratio;
     if app.config.edge.waf_offload_bytes == 0 || codings.is_empty() {
-        return Ok(decode_body(
-            headers,
-            bytes,
-            site.max_body_bytes,
-            ratio,
-            budget,
-        ));
+        return Ok(decode_body(headers, bytes, limit, ratio, budget));
     }
     let (headers, body) = (headers.clone(), bytes.clone());
-    let (limit, budget) = (site.max_body_bytes, budget.clone());
+    let budget = budget.clone();
     let cost = super::decode_offload_cost(bytes.len(), limit, ratio, codings.len());
     let decode = crate::compute::Offload::new(&app.compute.decode, 1, app.compute.client_key(ip));
     decode

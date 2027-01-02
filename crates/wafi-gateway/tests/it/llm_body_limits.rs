@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::future::BoxFuture;
-use wafi_core::config::{Config, Edge, Site, SiteKind};
+use wafi_core::config::{Config, Edge, Site, SiteKind, SiteRoute};
 use wafi_core::ext::{Extension, Filter, FilterContext, FilterStream};
 use wafi_core::{App, public_router};
 use wafi_gateway::{Settings, build_parts};
@@ -80,8 +80,9 @@ struct Gateway {
 }
 
 /// LLM sites `small.test` (4 KiB bodies), `large.test` (3 MiB),
-/// `filtered.test` (behind a filter that reads bodies) and `plain.test`, all
-/// under the global limit of 1 MiB.
+/// `filtered.test` (behind a filter that reads bodies), `plain.test` and
+/// `routed.test` (4 KiB, 16 KiB on its chat route), all under the global
+/// limit of 1 MiB.
 async fn gateway(budget: usize, max_concurrency: u32, ttft_ms: u64) -> Gateway {
     let mock = MockArgs {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -101,8 +102,15 @@ async fn gateway(budget: usize, max_concurrency: u32, ttft_ms: u64) -> Gateway {
         max_body_bytes,
         ..Default::default()
     };
+    let mut routed = site("routed", Some(4096));
+    routed.routes = vec![SiteRoute {
+        path: "/v1/chat/".into(),
+        max_body_bytes: Some(16 << 10),
+        ..Default::default()
+    }];
     let config = Config {
         sites: vec![
+            routed,
             site("small", Some(4096)),
             site("large", Some(3 << 20)),
             site("filtered", None),
@@ -189,6 +197,21 @@ async fn answer(mut stream: TcpStream) -> (u16, String) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     (status, text)
+}
+
+#[tokio::test]
+async fn a_routes_body_limit_holds_on_llm_sites() {
+    let gw = gateway(0, 8, 1).await;
+    assert_eq!(gw.post("routed.test", 16 << 10).await.0, 200);
+    let (status, body) = gw.post("routed.test", (16 << 10) + 1).await;
+    assert_eq!(status, 413, "{body}");
+    let events = gw
+        .app
+        .security
+        .audit
+        .recent(10, |e| e.source == "body_limit");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].route.as_deref(), Some("/v1/chat/"));
 }
 
 #[tokio::test]

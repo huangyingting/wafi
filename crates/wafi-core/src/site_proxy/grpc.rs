@@ -137,7 +137,7 @@ pub(super) async fn grpc(
                 let max_buf_bytes = guard_limits
                     .max_inspect_bytes
                     .max(max_frame_wire)
-                    .min(site.max_body_bytes.max(1024));
+                    .min(route.max_body_bytes.max(1024));
                 let read_timeout = app
                     .config
                     .timeouts
@@ -947,7 +947,7 @@ pub(super) async fn grpc(
         upstream.address(),
         req,
         headers,
-        site.max_body_bytes,
+        route.max_body_bytes,
         limits,
     )
     .await;

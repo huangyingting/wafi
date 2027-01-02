@@ -253,13 +253,17 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The largest request body a site accepts: the WAF's
+    /// The largest request body a site or route accepts: the WAF's
     /// `SecRequestBodyLimit`, so that the WAF refuses no body a site takes
-    /// (each site's own limit applies before the WAF reads it).
+    /// (each route's own limit applies before the WAF reads it).
     pub fn largest_body_limit(&self) -> usize {
         self.sites
             .iter()
-            .filter_map(|s| s.max_body_bytes)
+            .flat_map(|s| {
+                let routes = s.routes.iter().map(|r| r.max_body_bytes);
+                std::iter::once(s.max_body_bytes).chain(routes)
+            })
+            .flatten()
             .fold(self.max_body_bytes, usize::max)
     }
 

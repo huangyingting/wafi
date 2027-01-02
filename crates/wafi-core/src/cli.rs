@@ -724,6 +724,28 @@ pub fn check(path: PathBuf, strict: bool) -> anyhow::Result<()> {
             kind => println!("site {name}: {hosts} -> {kind}{extras}"),
         }
     }
+    let budget = config.edge.max_buffered_body_bytes;
+    for site in &config.sites {
+        let name = &site.name;
+        let own = site
+            .max_body_bytes
+            .map(|limit| (String::new(), limit))
+            .into_iter();
+        let routes = site.routes.iter().filter_map(|r| {
+            let limit = r.max_body_bytes?;
+            Some((format!(" route {}", r.path), limit))
+        });
+        for (at, limit) in own.chain(routes) {
+            println!("site {name}{at}: request bodies up to {limit} bytes");
+            if budget != 0 && limit > budget {
+                println!(
+                    "warning: site {name}{at}: max_body_bytes is above \
+                     edge.max_buffered_body_bytes ({budget}); a body the gateway \
+                     buffers to inspect it is refused (503) above that"
+                );
+            }
+        }
+    }
     for tcp in &config.tcp {
         let tls = match tcp.tls {
             crate::config::TcpTls::None => String::new(),
