@@ -615,8 +615,17 @@ impl Default for Floor {
 fn off() -> Mode {
     Mode::Off
 }
-/// The semantic rules that inspect values (semantic.conf).
-const SEMANTIC_INSPECTION: (u32, u32) = (210_001, 210_027);
+/// The semantic rules (semantic.conf): inspection, verdicts and CVE shapes.
+const SEMANTIC_RULE_IDS: (u32, u32) = (210_001, 210_033);
+
+/// Whether `tag` reaches semantic rules the floor keeps: their own tags, and
+/// the attack classes their findings take.
+fn reaches_kept_semantic(tag: &str, protected: &[(u32, u32)]) -> bool {
+    (matches!(tag, "wafi-semantic" | "wafi-cve") || wafi_modsec::engine::is_finding_class(tag))
+        && protected
+            .iter()
+            .any(|&(lo, hi)| SEMANTIC_RULE_IDS.0 <= hi && lo <= SEMANTIC_RULE_IDS.1)
+}
 
 fn floor_rules() -> Vec<String> {
     vec!["200002-200016".into()]
@@ -1386,15 +1395,14 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                     r.source("waf.rule_actions")
                 );
             }
-            if crs {
-                for tag in tags {
-                    ensure!(
-                        !floor.crs_classes.iter().any(|c| c.tag() == tag),
-                        "{at}: waf.rule_actions {} for tag {tag} ({}) weakens rules the floor keeps",
-                        action.as_str(),
-                        r.source("waf.rule_actions")
-                    );
-                }
+            for tag in tags {
+                let kept_crs = crs && floor.crs_classes.iter().any(|c| c.tag() == tag);
+                ensure!(
+                    !kept_crs && !reaches_kept_semantic(tag, &protected),
+                    "{at}: waf.rule_actions {} for tag {tag} ({}) weakens rules the floor keeps",
+                    action.as_str(),
+                    r.source("waf.rule_actions")
+                );
             }
         }
         for Exclusion {
@@ -1416,13 +1424,8 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
             }
             for tag in tags {
                 let kept_crs = crs && floor.crs_classes.iter().any(|c| c.tag() == tag);
-                // A class tag also excludes the semantic findings of it.
-                let kept_semantic = wafi_modsec::engine::is_finding_class(tag)
-                    && protected.iter().any(|&(lo, hi)| {
-                        SEMANTIC_INSPECTION.0 <= hi && lo <= SEMANTIC_INSPECTION.1
-                    });
                 ensure!(
-                    !kept_crs && !kept_semantic,
+                    !kept_crs && !reaches_kept_semantic(tag, &protected),
                     "{at}: the exclusion of {target} from tag {tag} ({}) is below the floor",
                     r.source("waf.exclusions")
                 );
@@ -1956,6 +1959,38 @@ mod tests {
             );
             assert!(err.contains(needle), "{text}: {err}");
         }
+        // Semantic rules the floor keeps: no tag of theirs or of their
+        // findings takes them out, logs or challenges them.
+        let kept = "[floor]\nrules = [\"210001-210027\"]\n[sites.app]\nwaf = ";
+        for (text, needle) in [
+            (
+                "{ rule_actions = [{ tags = [\"attack-xss\"], action = \"log\" }] }",
+                "floor keeps",
+            ),
+            (
+                "{ rule_actions = [{ tags = [\"attack-sqli\"], action = \"challenge\" }] }",
+                "floor keeps",
+            ),
+            (
+                "{ rule_actions = [{ tags = [\"wafi-semantic\"], action = \"log\" }] }",
+                "floor keeps",
+            ),
+            (
+                "{ exclusions = [{ tags = [\"wafi-semantic\"], target = \"ARGS\" }] }",
+                "below the floor",
+            ),
+        ] {
+            let text = format!("{kept}{text}");
+            let err = format!(
+                "{:#}",
+                compile(&text).err().unwrap_or_else(|| panic!("{text}"))
+            );
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+        compile(&format!(
+            "{kept}{{ rule_actions = [{{ tags = [\"attack-xss\"], action = \"block\" }}] }}"
+        ))
+        .unwrap();
         // The default floor: the body-error rules alone.
         for (text, needle) in [
             (

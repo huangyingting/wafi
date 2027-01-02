@@ -3295,8 +3295,9 @@ rules = ["200002-200016"]               # the default
 **Attack classes.** A CRS tag naming an attack class, in `waf.exclusions`
 and in `waf.rule_actions`, covers the semantic rules' findings of that class
 too, and of no other: a value excluded from `attack-xss` is still inspected
-for SQL injection. The floor refuses such an exclusion when its `rules` keep
-the semantic inspection rules (210001-210027).
+for SQL injection. When the floor's `rules` keep semantic rules
+(210001-210033), it refuses such an exclusion, and a `log` or `challenge`
+action, by a class tag or by the semantic rules' own (`wafi-semantic`).
 
 | Tag | Semantic findings |
 | --- | --- |
@@ -3404,8 +3405,9 @@ counted towards the semantic verdict; one of another class in the same
 request still refuses it). A rule
 named by ID takes the ID's action over any tag's; among several, the
 strictest wins (`block`, `challenge`, `log`). `log` and `challenge` weaken
-rules, so the floor refuses them for its `rules` and CRS classes (and a tag
-never reaches a floor rule), and for the CRS's setup and blocking rules.
+rules, so the floor refuses them for its `rules` and CRS classes, by rule ID
+or by a tag that reaches them (an attack class reaches the semantic rules it
+keeps), and for the CRS's setup and blocking rules.
 Under a capability in `detect` (`waf.crs.mode`, `waf.semantic.mode`) its
 rules' `challenge` and `block` are ignored; under `waf.mode = "detect"`
 every verdict is only recorded. A `challenge` rule of the response phases
