@@ -283,8 +283,9 @@ flowchart TD
 ```
 
 Strikes come from: blocking rules, WAF blocks (including WebSocket messages),
-refused credentials, infected uploads, wrong challenge solutions and wrong
-intelligence tokens. Default
+refused credentials, infected uploads, wrong challenge solutions, wrong
+intelligence tokens and `[[tcp]]` listeners' refusals ([5.16](#516-layer-4-refusals)).
+Default
 `[auto_ban]`: 20 strikes in 60 s ban for 1 h. It is off unless the section is
 present.
 
@@ -310,6 +311,7 @@ score halves every `half_life_secs` (600).
 | `rate_limited` | 1 | `client_mismatch` | 4 |
 | `api_violation` | 3 | `bola_suspect` | 8 |
 | `antivirus` | 10 | `schema` | 2 |
+| `l4_refused` | 3 | `l4_auth_failure` | 2 |
 
 A behaviour detector adds its own points, and there are further signals for the
 account protections and API checks. Points can be changed or set to 0 in
@@ -590,6 +592,24 @@ by fewer than 3 addresses are flagged and are the first dropped. Only scripts
 that at least 3 addresses reported are fetched, over HTTPS, from public
 addresses, without credentials, at most 5 MiB, with few redirects.
 Enforcement (`mode = "block"`) is not available.
+
+### 5.16 Layer-4 refusals
+
+What `[[tcp]]` and `[[udp]]` listeners refuse counts as refused HTTP requests
+do (`src/tcp/refusals.rs`). Each refusal is a security event with source `l4`
+and rule `<protocol>:<reason>`, at most 20 a second per listener; signals and
+strikes are not bounded by that. A TCP client's refusal then counts by what it
+was:
+
+| Refusal (`reason`) | Signal | Strike |
+| --- | --- | --- |
+| Policy: `not_allowed`, `tls_required`, `no_client_cert`, `refused_by_filter` (a plugin), and what a protocol inspector refuses: a command, statement, topic, user, database or a protocol violation (`protocol_blocked` and the inspectors' own reasons) | `l4_refused` | yes |
+| The server refused the login (`auth_failed`: PostgreSQL, MySQL, Redis, MongoDB, MQTT), or the listener's limit of failed logins was reached (`auth_failures`) | `l4_auth_failure` | yes |
+| Limits: `rate_limited`, `limit` | `rate_limited` | no |
+| Recorded only: `banned`, `no_route`, `bad_proxy_protocol`, `untrusted_proxy_protocol` | none | no |
+
+One read from a client counts at most 16 inspector refusals. UDP refusals are
+only recorded: a datagram's source address may be forged.
 
 ### Failure behaviour
 
