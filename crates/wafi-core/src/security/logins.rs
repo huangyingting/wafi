@@ -206,18 +206,15 @@ impl std::fmt::Debug for Password {
     }
 }
 
-/// What a login request's body named.
-pub struct Credentials {
-    pub username: String,
-    pub password: Option<Password>,
-}
-
 /// One request to a login endpoint, held from before it is forwarded (the
 /// place for checks of its credentials) until the application answers.
 pub struct LoginRequest {
     endpoint: Arc<Endpoint>,
-    /// `None`: the body could not be read.
-    pub credentials: Option<Credentials>,
+    /// The user name; `None`: the body named no user that could be read.
+    username: Option<String>,
+    /// Kept whether or not the body names a user (a password change often
+    /// does not).
+    password: Option<Password>,
     user_hmac: Option<String>,
     log_username: bool,
     leaked: bool,
@@ -392,7 +389,8 @@ impl Logins {
         let found = body.and_then(|body| fields(headers, body, &wanted));
         let mut request = LoginRequest {
             endpoint: endpoint.clone(),
-            credentials: None,
+            username: None,
+            password: None,
             user_hmac: None,
             log_username: self.log_usernames,
             leaked: false,
@@ -410,8 +408,9 @@ impl Logins {
         {
             let tag = hmac::sign(key, normalised.as_bytes());
             request.user_hmac = Some(wafi_common::hex::encode(tag.as_ref()));
-            request.credentials = Some(Credentials { username, password });
+            request.username = Some(username);
         }
+        request.password = password;
         Some(request)
     }
 
@@ -533,11 +532,7 @@ impl LoginRequest {
         (method, uri, request_headers): (&Method, &Uri, &HeaderMap),
         upstream_headers: &mut HeaderMap,
     ) -> Option<Response> {
-        let password = self
-            .credentials
-            .as_ref()
-            .and_then(|c| c.password.as_ref())
-            .filter(|p| !p.reveal().is_empty())?;
+        let password = self.password.as_ref().filter(|p| !p.reveal().is_empty())?;
         match check.leaked(password.reveal()).await {
             Ok(false) => return None,
             Ok(true) => self.leaked = true,
@@ -621,7 +616,7 @@ impl LoginRequest {
         let matches = |rules: &[Rule]| rules.iter().any(|r| r.matches(status, headers));
         if matches(&self.endpoint.failure) {
             Outcome::Failure
-        } else if self.credentials.is_some() && matches(&self.endpoint.success) {
+        } else if self.username.is_some() && matches(&self.endpoint.success) {
             Outcome::Success
         } else {
             Outcome::Unknown
@@ -667,9 +662,9 @@ impl LoginRequest {
         if attempt.leaked {
             detail.push_str(" leaked");
         }
-        if let (true, Some(credentials)) = (self.log_username, &self.credentials) {
+        if let (true, Some(username)) = (self.log_username, &self.username) {
             detail.push_str(" username=");
-            detail.push_str(&crate::edge_guard::truncate(&credentials.username, 256));
+            detail.push_str(&crate::edge_guard::truncate(username, 256));
         }
         let event = SecurityEvent::new(ctx, method, uri, request_headers, "log", "login", status)
             .rule(format!("login.{}", attempt.kind.as_str()))
@@ -1165,12 +1160,8 @@ mod tests {
     }
 
     fn credentials(request: &LoginRequest) -> Option<(&str, Option<&str>)> {
-        request.credentials.as_ref().map(|c| {
-            (
-                c.username.as_str(),
-                c.password.as_ref().map(Password::reveal),
-            )
-        })
+        let password = request.password.as_ref().map(Password::reveal);
+        request.username.as_deref().map(|name| (name, password))
     }
 
     const FORM: &str = "application/x-www-form-urlencoded";
@@ -1218,7 +1209,7 @@ mod tests {
             ("multipart/form-data; boundary=b", "junk"),
         ] {
             let request = read(BASIC, content_type, body).unwrap();
-            assert!(request.credentials.is_none(), "{body}");
+            assert!(request.username.is_none(), "{body}");
             // The application's answer still says how the attempt ended.
             assert_eq!(
                 request.outcome(401, &HeaderMap::new()),
@@ -1227,15 +1218,27 @@ mod tests {
             );
         }
         let big = format!("username=ann&password={}", "x".repeat(MAX_BODY));
-        assert!(read(BASIC, FORM, &big).unwrap().credentials.is_none());
+        assert!(read(BASIC, FORM, &big).unwrap().username.is_none());
         let endpoint = Arc::new(endpoint(BASIC).unwrap());
         assert!(
             logins()
                 .read(&endpoint, &headers(FORM), None)
                 .unwrap()
-                .credentials
+                .username
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_password_is_kept_when_no_user_is_named() {
+        // A password change names no user; so may a login whose name cannot
+        // be read. The password is still there for the checks.
+        let change = "path = \"/p\"\nkind = \"change_password\"\nfailure = { status = [401] }";
+        for config in [change, BASIC] {
+            let request = read(config, FORM, "password=x").unwrap();
+            assert_eq!(request.password.as_ref().map(Password::reveal), Some("x"));
+            assert!(request.username.is_none() && request.user_hmac().is_none());
+        }
     }
 
     #[test]
