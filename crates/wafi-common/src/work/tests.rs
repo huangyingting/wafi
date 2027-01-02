@@ -107,3 +107,26 @@ fn the_shared_cache_stays_within_its_capacity() {
         || cache.len(),
     );
 }
+
+fn cost(micros: u64) -> Work {
+    Work {
+        allocated: 0,
+        cpu: Duration::from_micros(micros),
+    }
+}
+
+#[test]
+fn a_pause_in_one_run_is_not_work() {
+    let mut runs = 0;
+    assert_split_confirmed("a pause", 100, 1, || {
+        runs += 1;
+        (cost(10), cost(if runs == 1 { 40_000 } else { 20 }))
+    });
+    assert_eq!(runs, 2);
+}
+
+#[test]
+#[should_panic(expected = "pieces take")]
+fn work_over_the_allowance_in_every_run_fails() {
+    assert_split_confirmed("a rescan", 100, 1, || (cost(10), cost(40_000)));
+}

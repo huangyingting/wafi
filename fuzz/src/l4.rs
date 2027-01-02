@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use wafi_common::work::{assert_split, measure};
+use wafi_common::work::{assert_split_confirmed, measure};
 use wafi_core::config::{ProtocolPolicy, TcpProtocol};
 use wafi_core::l4_protocols::{
     CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector, ProtocolMetrics, pre_connect,
@@ -110,20 +110,25 @@ pub fn drive(inspector: &mut dyn ProtocolInspector, events: &[Event<'_>], chunk:
     traffic
 }
 
-/// [`drive`] of `events` through `whole` as they are and through `split` in
-/// reads of `chunk` bytes, which may cost only a bounded multiple of the work.
+/// [`drive`] of `events` through an inspector of `open(usize::MAX)` as they
+/// are and through one of `open(chunk)` in reads of `chunk` bytes, which may
+/// cost only a bounded multiple of the work. `open` gives a fresh inspector
+/// whose handshake was read in reads of that size.
 pub fn drive_both(
-    whole: &mut dyn ProtocolInspector,
-    split: &mut dyn ProtocolInspector,
+    open: impl Fn(usize) -> Box<dyn ProtocolInspector>,
     events: &[Event<'_>],
     chunk: usize,
 ) -> (Traffic, Traffic) {
     let (mut a, mut b) = (Traffic::default(), Traffic::default());
-    let one = measure(|| a = drive(whole, events, usize::MAX));
-    let many = measure(|| b = drive(split, events, chunk));
     // Each event may end in a short read of its own.
     let len: usize = events.iter().map(|e| e.data.len() + chunk).sum();
-    assert_split("split reads", len, chunk, one, many);
+    assert_split_confirmed("split reads", len, chunk, || {
+        let (mut whole, mut split) = (open(usize::MAX), open(chunk));
+        (
+            measure(|| a = drive(&mut *whole, events, usize::MAX)),
+            measure(|| b = drive(&mut *split, events, chunk)),
+        )
+    });
     (a, b)
 }
 

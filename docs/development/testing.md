@@ -722,7 +722,10 @@ These tests are `tests/it/work.rs` in wafi-core (the layer-4 inspectors),
 wafi-http (WebSocket frames, chunked bodies), wafi-llm (the streamed-completion
 processor) and wafi-semantic (the streaming response scanner). A new decoder
 of data that arrives in pieces gets a case there. The fuzz targets that
-compare split with whole delivery assert the same (`assert_split`).
+compare split with whole delivery assert the same split cost
+(`assert_split_confirmed`): the CPU time of one run under a sanitizer takes in
+its pauses, so a run over the allowance is taken again from a fresh state and
+fails only if every run is over.
 
 For a table keyed by what clients send (addresses, users, tokens), the shared
 flood test is `wafi_common::work::assert_bounded`: ten times the capacity in

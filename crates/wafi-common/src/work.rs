@@ -109,14 +109,22 @@ const PER_PIECE_CPU: Duration = Duration::from_micros(5);
 const ALLOCATION_FLOOR: u64 = 64 * 1024;
 const CPU_FLOOR: Duration = Duration::from_millis(20);
 
+/// Further runs [`assert_split_confirmed`] takes of one over the allowance.
+const CONFIRM_RUNS: u32 = 4;
+
+fn least(a: Work, b: Work) -> Work {
+    Work {
+        allocated: a.allocated.min(b.allocated),
+        cpu: a.cpu.min(b.cpu),
+    }
+}
+
 /// The least of three runs: the CPU time of a run varies, what it must do
 /// does not.
 fn best(run: &mut impl FnMut()) -> Work {
     let mut work = measure(&mut *run);
     for _ in 0..2 {
-        let again = measure(&mut *run);
-        work.cpu = work.cpu.min(again.cpu);
-        work.allocated = work.allocated.min(again.allocated);
+        work = least(work, measure(&mut *run));
     }
     work
 }
@@ -174,20 +182,56 @@ pub fn assert_linear(
 /// When it is not.
 pub fn assert_split(what: &str, len: usize, piece: usize, whole: Work, split: Work) {
     let pieces = len.div_ceil(piece.max(1)) as u64;
-    let bytes = whole.allocated * SPLIT_ALLOCATION + pieces * PER_PIECE_BYTES + ALLOCATION_FLOOR;
+    let allowed = split_allowance(pieces, whole);
     assert!(
-        split.allocated <= bytes,
+        split.allocated <= allowed.allocated,
         "{what}: {len} bytes in {pieces} pieces allocate {} bytes, {} in one piece",
         split.allocated,
         whole.allocated
     );
-    let cpu = whole.cpu * SPLIT_CPU + PER_PIECE_CPU * pieces as u32 + CPU_FLOOR;
     assert!(
-        split.cpu <= cpu,
+        split.cpu <= allowed.cpu,
         "{what}: {len} bytes in {pieces} pieces take {:?}, {:?} in one piece",
         split.cpu,
         whole.cpu
     );
+}
+
+/// What `pieces` pieces may cost where one piece costs `whole`.
+fn split_allowance(pieces: u64, whole: Work) -> Work {
+    Work {
+        allocated: whole.allocated * SPLIT_ALLOCATION + pieces * PER_PIECE_BYTES + ALLOCATION_FLOOR,
+        cpu: whole.cpu * SPLIT_CPU + PER_PIECE_CPU * pieces as u32 + CPU_FLOOR,
+    }
+}
+
+/// [`assert_split`] for a fuzz target: `run` measures the work in one piece
+/// and in pieces, each from a fresh state. The CPU time of one run includes
+/// whatever pauses fell into it (a sanitizer's, mostly), so a run over the
+/// allowance is taken again and the least of each counts: work that grows
+/// with the pieces stays over.
+///
+/// # Panics
+///
+/// When every run is over.
+pub fn assert_split_confirmed(
+    what: &str,
+    len: usize,
+    piece: usize,
+    mut run: impl FnMut() -> (Work, Work),
+) {
+    let pieces = len.div_ceil(piece.max(1)) as u64;
+    let (mut whole, mut split) = run();
+    for _ in 0..CONFIRM_RUNS {
+        let allowed = split_allowance(pieces, whole);
+        if split.allocated <= allowed.allocated && split.cpu <= allowed.cpu {
+            return;
+        }
+        let (again_whole, again_split) = run();
+        whole = least(whole, again_whole);
+        split = least(split, again_split);
+    }
+    assert_split(what, len, piece, whole, split);
 }
 
 /// Fails unless a table keyed by what clients send keeps at most `capacity`

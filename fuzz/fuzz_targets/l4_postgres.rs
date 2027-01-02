@@ -52,7 +52,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let chunk = usize::from(*chunk).max(1);
     let policy = policy(TcpProtocol::Postgres, *bits);
-    let (Some(mut whole), split) = (
+    let (Some(whole), split) = (
         open(policy.clone(), hello, usize::MAX),
         open(policy.clone(), hello, chunk),
     ) else {
@@ -62,7 +62,7 @@ fuzz_target!(|data: &[u8]| {
         );
         return;
     };
-    let mut split = split.expect("refused only when split");
+    let split = split.expect("refused only when split");
     assert_eq!(whole.prefetched, split.prefetched);
     assert_eq!(whole.unread, split.unread);
     assert_eq!(whole.route_key, split.route_key);
@@ -79,7 +79,12 @@ fuzz_target!(|data: &[u8]| {
         data: &whole.unread,
     });
     seen.extend(events(rest));
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), hello, size)
+            .expect("opened above")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
 
     if bits & 2 != 0 {

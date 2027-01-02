@@ -34,9 +34,9 @@ fuzz_target!(|data: &[u8]| {
     let chunk = usize::from(*chunk).max(1);
     let (whole, split) = (
         open(policy.clone(), hello, usize::MAX),
-        open(policy, hello, chunk),
+        open(policy.clone(), hello, chunk),
     );
-    let (Some(mut whole), Some(mut split)) = (whole, split) else {
+    let (Some(whole), Some(split)) = (whole, split) else {
         return;
     };
     assert_eq!(whole.prefetched, split.prefetched);
@@ -50,6 +50,11 @@ fuzz_target!(|data: &[u8]| {
     assert!(bits & 4 == 0 || lower.contains("openssh"));
 
     let seen = events(rest);
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), hello, size)
+            .expect("opened above")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
 });

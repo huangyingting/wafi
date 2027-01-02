@@ -52,10 +52,13 @@ fuzz_target!(|data: &[u8]| {
     let read_only = raw.read_only;
     let listed = !raw.mqtt_publish_topics.is_empty();
     let policy = CompiledProtocolPolicy::compile("fuzz", TcpProtocol::Mqtt, &raw);
-    let mut whole = open(policy.clone(), b"", usize::MAX).expect("MQTT opens");
-    let mut split = open(policy, b"", chunk).expect("MQTT opens");
     let seen = events(rest);
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), b"", size)
+            .expect("MQTT opens")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
     for run in [&a, &b] {
         for topic in published(&run.to_upstream) {

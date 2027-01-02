@@ -100,10 +100,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let chunk = usize::from(*chunk).max(1);
     let policy = policy(TcpProtocol::Redis, *bits);
-    let mut whole = open(policy.clone(), b"", usize::MAX).expect("Redis opens");
-    let mut split = open(policy, b"", chunk).expect("Redis opens");
     let seen = events(rest);
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), b"", size)
+            .expect("Redis opens")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
     // A refusal goes between the server's messages, never inside one.
     let server: Vec<u8> = seen

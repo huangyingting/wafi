@@ -64,8 +64,6 @@ fuzz_target!(|data: &[u8]| {
     };
     let chunk = usize::from(*chunk).max(1);
     let policy = policy(TcpProtocol::Mysql, *bits);
-    let mut whole = open(policy.clone(), b"", usize::MAX).expect("MySQL opens");
-    let mut split = open(policy, b"", chunk).expect("MySQL opens");
     let preamble = login();
     let mut seen: Vec<Event<'_>> = Vec::new();
     if flags & 1 != 0 {
@@ -76,7 +74,12 @@ fuzz_target!(|data: &[u8]| {
     }
     let before = seen.len();
     seen.extend(events(rest));
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), b"", size)
+            .expect("MySQL opens")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
 
     // The login passes whatever the policy that names `app` and `shop`.

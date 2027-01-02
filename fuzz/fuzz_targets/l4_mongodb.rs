@@ -36,10 +36,13 @@ fuzz_target!(|data: &[u8]| {
     if policy.allow_scripts && *bits & 31 == 0 {
         return;
     }
-    let mut whole = open(policy.clone(), b"", usize::MAX).expect("MongoDB opens");
-    let mut split = open(policy, b"", chunk).expect("MongoDB opens");
     let seen = events(rest);
-    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
+    let fresh = |size| {
+        open(policy.clone(), b"", size)
+            .expect("MongoDB opens")
+            .inspector
+    };
+    let (a, b) = drive_both(fresh, &seen, chunk);
     same(&a, &b);
     let blocked: &[&[u8]] = match (bits & 1 != 0, bits & 2 != 0) {
         (true, _) => &[b"insert", b"update", b"delete", b"drop"],
