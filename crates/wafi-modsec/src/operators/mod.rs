@@ -2,6 +2,8 @@
 
 pub(crate) mod comparison;
 mod detection;
+#[cfg(test)]
+pub(crate) use detection::counting;
 mod fuzzy_hash;
 mod geo;
 mod inspect_file;

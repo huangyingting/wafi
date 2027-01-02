@@ -173,6 +173,14 @@ enum TargetName<'a> {
 }
 
 impl TargetName<'_> {
+    /// The name rendered.
+    fn rendered(&self) -> String {
+        match self {
+            Self::Value(name) => name.rendered(),
+            Self::Count(spec) => spec.counted_name(),
+        }
+    }
+
     /// The name rendered, in `texts` where it can be.
     fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
         match self {

@@ -181,6 +181,24 @@ fn remove_target_by_tag_keeps_the_other_targets() {
     assert!(blocked(XSS_PERF, "/index.html?q=abc"));
 }
 
+/// A removal naming a whole variable skips it: its count is zero, and the
+/// rule's other targets are still inspected.
+#[test]
+fn a_removed_variable_counts_nothing_and_leaves_the_other_targets() {
+    let rules = r#"
+SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=attack-test;ARGS"
+SecRule &ARGS "@eq 0" "id:100,phase:2,pass,tag:'attack-test'"
+SecRule ARGS|REQUEST_HEADERS:Host "@contains example" "id:101,phase:2,pass,tag:'attack-test'"
+SecRule ARGS "@contains abc" "id:102,phase:2,pass,tag:'attack-test'"
+SecRule ARGS "@contains abc" "id:103,phase:2,pass"
+"#;
+    assert_eq!(
+        matched_rules(rules, "/?q=abc&r=example"),
+        ["1", "100", "101", "103"]
+    );
+}
+
 #[test]
 fn remove_target_by_tag_does_not_fire_for_a_suspicious_path() {
     // The path contains '<', outside the byte range: 941010 does not fire and

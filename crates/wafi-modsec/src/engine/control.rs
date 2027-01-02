@@ -923,6 +923,33 @@ impl TransactionControls {
         })
     }
 
+    /// Whether a target exclusion of this rule takes every value of the
+    /// target `var`: one that names its variable whole.
+    pub(crate) fn removes_variable<'a, T>(
+        &self,
+        rule_id: Option<&str>,
+        rule_tags: T,
+        msg: Option<&str>,
+        var: &VariableSpec,
+    ) -> bool
+    where
+        T: IntoIterator<Item = &'a str> + Clone,
+    {
+        let whole = |target: &VariableSpec| target.name == var.name && target.selection.is_none();
+        self.removed_targets
+            .iter()
+            .any(|(r, target)| whole(target) && Some(r.as_str()) == rule_id)
+            || self
+                .removed_targets_by_tag
+                .iter()
+                .any(|(tag, _, target)| whole(target) && has_tag(rule_tags.clone(), tag))
+            || self.more.as_ref().is_some_and(|more| {
+                more.removed_targets_by_msg
+                    .iter()
+                    .any(|(m, _, target)| whole(target) && Some(m.as_str()) == msg)
+            })
+    }
+
     /// Whether a target exclusion of this rule, by id or by tag, names the
     /// variable of `var`.
     ///

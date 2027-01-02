@@ -408,6 +408,14 @@ impl DetectSemanticOperator {
     }
 }
 
+/// Values this thread's semantic rules analysed.
+#[cfg(test)]
+pub(crate) mod counting {
+    thread_local!(pub(crate) static ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+}
+#[cfg(test)]
+use counting::ANALYSES;
+
 impl DetectSemanticOperator {
     /// The load-time notices for legacy `langs=` spellings (#164), also
     /// logged as warnings when the rule loads.
@@ -416,6 +424,8 @@ impl DetectSemanticOperator {
     }
 
     fn inspect(&self, bytes: &[u8]) -> wafi_semantic::InspectionReport {
+        #[cfg(test)]
+        ANALYSES.set(ANALYSES.get() + 1);
         if self.content_kind == ContentKind::Plain {
             self.engine.inspect(bytes)
         } else {

@@ -977,7 +977,7 @@ impl Transaction {
         (matches, fresh): (&mut Vec<RuleMatch>, &mut wafi_common::arena::TextArena),
         values: &mut ValueCache,
     ) -> Result<()> {
-        if rule.operator_spec.name == OperatorName::DetectSemantic {
+        if rule.operator_negated && rule.operator_spec.name == OperatorName::DetectSemantic {
             if let Some(classes) = self.classes_of(owner) {
                 self.evaluate_classed(rule, owner, classes, matches, fresh);
                 return Ok(());
@@ -1084,7 +1084,7 @@ impl Transaction {
                 .map_or("", String::as_str)
         };
         let mut test = |name: TargetName<'_>,
-                        variable: crate::parser::VariableName,
+                        spec: &crate::parser::VariableSpec,
                         value: Cow<'_, str>,
                         cacheable: bool,
                         values: &mut ValueCache| {
@@ -1155,46 +1155,32 @@ impl Transaction {
             // recorded with the variable's name and that text.
             // Whether the value matched (and was recorded).
             let mut record = |transformed: &str, result: crate::operators::OperatorResult| {
-                let hit = result.matched != rule.operator_negated;
-                if hit {
-                    // ModSecurity's MATCHED_VAR is the *variable's* value,
-                    // not the portion the operator hit. The portion is
-                    // reported separately, since an audit log wants both:
-                    // the value to judge the match, the portion to see
-                    // what triggered it. A portion that is the whole value
-                    // (a comparison, `@rx ^.*$`) is that text, made once.
-                    let (value, portion) = match (result.matched_value, result.matched_range) {
-                        (Some(portion), _) if portion == transformed => {
-                            (Text::Own(portion), Portion::Value)
-                        }
-                        (Some(portion), _) => (
-                            Text::copy(fresh, transformed),
-                            Portion::Part(Text::Own(portion)),
-                        ),
-                        // Where it is in the value, which the operator did
-                        // not copy.
-                        (None, Some((0, end))) if end == transformed.len() => {
-                            (Text::copy(fresh, transformed), Portion::Value)
-                        }
-                        (None, Some((start, end))) => {
-                            let part = transformed.get(start..end);
-                            debug_assert!(part.is_some(), "a range of the value");
-                            let part = Text::copy(fresh, part.unwrap_or_default());
-                            (Text::copy(fresh, transformed), Portion::Part(part))
-                        }
-                        (None, None) => (Text::copy(fresh, transformed), Portion::None),
-                    };
-                    let matched = MatchedVariable {
-                        name: name.text(fresh),
-                        value,
-                        portion,
-                    };
-                    matches.push(RuleMatch {
-                        captures: result.captures,
-                        matched_variable: Some(matched),
-                    });
+                if result.matched == rule.operator_negated {
+                    return false;
                 }
-                hit
+                // The classes `ctl:` treats apart matter only for a value that
+                // matches with all of them (transaction::classed).
+                if rule.operator_spec.name == OperatorName::DetectSemantic {
+                    if let Some(classes) = self.classes_of(owner) {
+                        let (first, last) = self.match_classed(
+                            operator,
+                            classes,
+                            spec,
+                            &name.rendered(),
+                            transformed,
+                            result,
+                        );
+                        for result in first.into_iter().chain(Some(last)) {
+                            if result.matched != rule.operator_negated {
+                                push_match(matches, fresh, &name, transformed, result);
+                            }
+                        }
+                        // No miss, whatever was recorded.
+                        return true;
+                    }
+                }
+                push_match(matches, fresh, &name, transformed, result);
+                true
             };
 
             // The operators the engine runs itself, tested for once per value.
@@ -1214,7 +1200,7 @@ impl Transaction {
                 {
                     let transformed = rule.transformations.apply(&value);
                     let found = rest_path.evaluate(
-                        variable,
+                        spec.name,
                         &transformed,
                         &self.request.uri_raw,
                         &self.request.method,
@@ -1473,8 +1459,16 @@ impl Transaction {
             }
             // An exclusion names one variable, so it can only take values of
             // a target with that variable: the others are not filtered.
+            // One naming the variable whole leaves no value to look at.
             let filter_targets = rule_has_removals
                 && self.controls.removes_from_variable(
+                    owner.id.as_deref(),
+                    owner.tags(),
+                    owner_msg,
+                    spec,
+                );
+            let removed = filter_targets
+                && self.controls.removes_variable(
                     owner.id.as_deref(),
                     owner.tags(),
                     owner_msg,
@@ -1489,12 +1483,13 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), spec.name, value, cacheable, values);
+                    test(TargetName::Value(name), spec, value, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
             // resolver finds any other, and every target without a plan.
             match plan.map(|plan| plan.target(position)) {
+                _ if removed => {}
                 Some(TargetPlan::TxKey {
                     key,
                     lowered,
@@ -1523,7 +1518,7 @@ impl Transaction {
                 let mut digits = [0u8; 20];
                 test(
                     TargetName::Count(spec),
-                    spec.name,
+                    spec,
                     Cow::Borrowed(decimal(count, &mut digits)),
                     false,
                     values,
@@ -1662,6 +1657,52 @@ impl Transaction {
                 && controls.is_target_removed_by_tag(owner.tags(), spec, name)
             || controls.is_target_removed_by_msg(owner.metadata.msg.as_deref(), spec, name)
     }
+}
+
+/// Record a value's match: the variable's name and value (transformed), and
+/// the portion of it the operator hit.
+#[inline(always)]
+fn push_match(
+    matches: &mut Vec<RuleMatch>,
+    fresh: &mut wafi_common::arena::TextArena,
+    name: &TargetName<'_>,
+    transformed: &str,
+    result: crate::operators::OperatorResult,
+) {
+    // ModSecurity's MATCHED_VAR is the *variable's* value,
+    // not the portion the operator hit. The portion is
+    // reported separately, since an audit log wants both:
+    // the value to judge the match, the portion to see
+    // what triggered it. A portion that is the whole value
+    // (a comparison, `@rx ^.*$`) is that text, made once.
+    let (value, portion) = match (result.matched_value, result.matched_range) {
+        (Some(portion), _) if portion == transformed => (Text::Own(portion), Portion::Value),
+        (Some(portion), _) => (
+            Text::copy(fresh, transformed),
+            Portion::Part(Text::Own(portion)),
+        ),
+        // Where it is in the value, which the operator did
+        // not copy.
+        (None, Some((0, end))) if end == transformed.len() => {
+            (Text::copy(fresh, transformed), Portion::Value)
+        }
+        (None, Some((start, end))) => {
+            let part = transformed.get(start..end);
+            debug_assert!(part.is_some(), "a range of the value");
+            let part = Text::copy(fresh, part.unwrap_or_default());
+            (Text::copy(fresh, transformed), Portion::Part(part))
+        }
+        (None, None) => (Text::copy(fresh, transformed), Portion::None),
+    };
+    let matched = MatchedVariable {
+        name: name.text(fresh),
+        value,
+        portion,
+    };
+    matches.push(RuleMatch {
+        captures: result.captures,
+        matched_variable: Some(matched),
+    });
 }
 
 /// The first stage of `value` at which `rule`'s `operator` (with the rule's
