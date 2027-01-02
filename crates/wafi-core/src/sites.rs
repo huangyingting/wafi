@@ -12,9 +12,11 @@ use wafi_http::router::{IntoResponse, Response};
 use wafi_http_types::{Request, StatusCode, header};
 
 use crate::config::{Config, SiteKind};
+use crate::edge_guard::WafBodyPending;
 use crate::ext::Gateway;
 use crate::paths::PathCase;
 use crate::scope::ScopeKey;
+use crate::waf::WafWireHeaders;
 
 /// Serializes rare circuit-breaker ejection checks (`max_ejection_percent`)
 /// across concurrent requests so two peers cannot simultaneously read
@@ -1290,15 +1292,7 @@ pub async fn dispatch(
         }
     }
     let handler = gw.handler(&site, route).cloned();
-    req = match Box::pin(judge_unread_answer(
-        &app,
-        &site,
-        handler.as_deref(),
-        peer,
-        req,
-    ))
-    .await
-    {
+    req = match Box::pin(judge_unread_answer(&app, handler.as_deref(), peer, req)).await {
         Ok(req) => req,
         Err(refusal) => return refusal,
     };
@@ -1358,6 +1352,11 @@ async fn serve_cached(
     if matches!(*req.method(), Method::GET | Method::HEAD)
         && !req.headers().contains_key(header::UPGRADE)
     {
+        // The WAF's later phases judge what the client sent.
+        if app.waf().is_some() && req.extensions().get::<WafWireHeaders>().is_none() {
+            let wire = req.headers().clone();
+            req.extensions_mut().insert(WafWireHeaders(wire));
+        }
         crate::compress::normalize_accept_encoding(req.headers_mut());
     }
     let rules = site.has_response_rules().then(|| {
@@ -1373,12 +1372,19 @@ async fn serve_cached(
     });
     let vary_headers = crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
     let upstream_site = site.clone();
+    let judge = req.extensions().get::<WafBodyPending>().is_some().then(|| {
+        let app = app.clone();
+        let judge: crate::cache::Judge =
+            Box::new(move |req| Box::pin(judge_bodyless(app, peer, req)));
+        judge
+    });
     let mut response = cache
         .serve_with_vary_headers(
             req,
             Some(vary_headers),
             authenticated,
             as_sent,
+            judge,
             move |req| crate::site_proxy::handle(app, upstream_site, route, peer, host, req),
         )
         .await;
@@ -1544,15 +1550,7 @@ async fn dispatch_cold(
         req.extensions_mut().insert(site.scope_of(route).clone());
     }
     let app = gw.app.clone();
-    req = match Box::pin(judge_unread_answer(
-        &app,
-        &site,
-        handler.as_deref(),
-        peer,
-        req,
-    ))
-    .await
-    {
+    req = match Box::pin(judge_unread_answer(&app, handler.as_deref(), peer, req)).await {
         Ok(req) => req,
         Err(refusal) => return refusal,
     };
@@ -1587,31 +1585,42 @@ async fn dispatch_cold(
     response
 }
 
-/// [`crate::edge_guard::judge_unread`] for a request whose answer may not
-/// read its body: a module's handler that does not inspect it, or the cache.
+/// [`crate::edge_guard::judge_unread`] for a module's handler that does not
+/// read the request's body. (What the cache may answer itself it has judged
+/// through [`judge_bodyless`].)
 async fn judge_unread_answer(
     app: &Arc<crate::App>,
-    site: &Site,
     handler: Option<&dyn crate::ext::SiteHandler>,
     peer: std::net::SocketAddr,
     req: wafi_http::router::Request,
 ) -> Result<wafi_http::router::Request, Response> {
-    use wafi_http_types::Method;
-    let unread = match handler {
-        Some(handler) => !handler.inspects_body(&req),
-        None => site.cache.is_some() && matches!(*req.method(), Method::GET | Method::HEAD),
-    };
-    let ctx = req.extensions().get::<crate::security::RequestContext>();
-    let (true, Some(ctx)) = (unread, ctx.cloned()) else {
+    let Some(handler) = handler.filter(|handler| !handler.inspects_body(&req)) else {
         return Ok(req);
     };
-    let mut req = crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, b"").await?;
-    // A handler reads no body: no phase is to come, and what a filter then
-    // changes is judged again. The proxy behind the cache still runs its own.
-    if handler.is_some() {
-        req.extensions_mut()
-            .remove::<crate::edge_guard::WafBodyPending>();
-    }
+    let Some(ctx) = req.extensions().get::<crate::security::RequestContext>() else {
+        return Ok(req);
+    };
+    let ctx = ctx.clone();
+    let mut req = crate::edge_guard::judge_unread(app, Some(handler), &ctx, peer, req, b"").await?;
+    // No phase is to come, and what a filter then changes is judged again.
+    req.extensions_mut().remove::<WafBodyPending>();
+    Ok(req)
+}
+
+/// The WAF's pending body phase of a request without a body, run once: the
+/// cache, and the proxy behind it, then owe it none.
+async fn judge_bodyless(
+    app: Arc<crate::App>,
+    peer: std::net::SocketAddr,
+    req: wafi_http::router::Request,
+) -> Result<wafi_http::router::Request, Response> {
+    let ctx = req
+        .extensions()
+        .get::<crate::security::RequestContext>()
+        .cloned()
+        .unwrap_or_else(|| crate::edge_guard::context(&app, peer, &req));
+    let mut req = crate::edge_guard::judge_unread(&app, None, &ctx, peer, req, b"").await?;
+    req.extensions_mut().remove::<WafBodyPending>();
     Ok(req)
 }
 

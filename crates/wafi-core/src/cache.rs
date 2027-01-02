@@ -42,6 +42,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use wafi_common::future::BoxFuture;
 use wafi_common::sharded::ShardedMap;
 use wafi_http::Body;
 use wafi_http::router::Request;
@@ -54,6 +55,11 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, he
 /// `Vary` with them applied, and keeps the upstream's own headers: what the
 /// rules take from one request never reaches another.
 pub type AsSent = Box<dyn Fn(&mut HeaderMap) + Send + Sync>;
+
+/// What a request without a body still owes before the cache may answer it
+/// (the WAF's body phase, left pending while the stream had not ended): it
+/// gives the request back, or the refusal that answers it.
+pub type Judge = Box<dyn FnOnce(Request) -> BoxFuture<'static, Result<Request, Response>> + Send>;
 
 /// `headers` as the caller will send them.
 fn sent<'a>(
@@ -480,7 +486,7 @@ impl Cache {
         F: FnOnce(Request) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Response> + Send + 'static,
     {
-        self.serve_with_vary_headers(req, None, authenticated, None, inner)
+        self.serve_with_vary_headers(req, None, authenticated, None, None, inner)
             .await
     }
 
@@ -491,13 +497,16 @@ impl Cache {
     /// stripped or rewritten before reaching the origin.
     ///
     /// `as_sent` is what the caller does to the headers of every response it
-    /// is handed (see [`AsSent`]).
+    /// is handed (see [`AsSent`]). `judge` runs for a request that turns out
+    /// to have no body, before it is looked up (see [`Judge`]); one with a
+    /// body goes to `inner` as it is.
     pub async fn serve_with_vary_headers<F, Fut>(
         self: &Arc<Self>,
         mut req: Request,
         vary_headers: Option<HeaderMap>,
         authenticated: bool,
         as_sent: Option<AsSent>,
+        judge: Option<Judge>,
         inner: F,
     ) -> Response
     where
@@ -517,6 +526,12 @@ impl Cache {
         if has_body(&mut req).await {
             self.count("bypass");
             return inner(req).await;
+        }
+        if let Some(judge) = judge {
+            req = match judge(req).await {
+                Ok(req) => req,
+                Err(refusal) => return refusal,
+            };
         }
         if let Some(uri) = self.without_ignored(req.uri()) {
             *req.uri_mut() = uri;

@@ -201,6 +201,13 @@ the cache; one `Range` on a fresh entry gets 206 or 416; clients'
 `Cache-Control` is ignored unless `honor_client_no_cache`. A GET or HEAD
 with a body passes through, neither answered from the cache nor stored.
 
+**The WAF judges a request once.** One with a body is judged by the proxy it
+passes to. One without a body whose body phase is still pending (an HTTP/2 or
+HTTP/3 stream not ended with its headers) is judged before the lookup, so a
+hit, a miss and a refresh behind a stale answer owe it nothing more. The WAF
+reads the request's headers as the client sent them, not as the cache
+rewrites `Accept-Encoding`.
+
 **Response header rules and CORS.** Entries keep the upstream's own headers;
 the rules are applied to every response served, with that request's values.
 
