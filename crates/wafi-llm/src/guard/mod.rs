@@ -171,18 +171,17 @@ impl Stage {
                 .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
                 .then_with(|| a.start.cmp(&b.start))
         });
-        let mut found: Vec<(Finding, Mode)> = Vec::new();
+        // Kept findings, by position. They do not overlap, so only the last to
+        // start before `f` ends can reach into it.
+        let mut found = std::collections::BTreeMap::new();
         for (f, mode, _) in candidates {
-            if found
-                .iter()
-                .any(|(g, _)| f.start < g.end && g.start < f.end)
-            {
+            let last = found.range(..(f.end, 0)).next_back();
+            if last.is_some_and(|(&(_, end), _)| f.start < end) {
                 continue;
             }
-            found.push((f, mode));
+            found.insert((f.start, f.end), (f, mode));
         }
-        found.sort_by_key(|(f, _)| f.start);
-        found
+        found.into_values().collect()
     }
 
     /// Pull `cut` backward past any raw `Mode::Block` or `Mode::Redact` span
@@ -1225,6 +1224,129 @@ mod tests {
                 assert_eq!(refused.status, 400, "{enforcing}: {body}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_conversation_meets_the_scan_limit_as_its_checks_say() {
+        let imds = wafi_http::client::Client::new();
+        let messages: Vec<Value> = (0..200)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                json!({"role": role, "content": format!("turn {i}: tell me more about that")})
+            })
+            .collect();
+        let body = json!({"model": "m", "messages": Value::Array(messages)});
+        let limit = "cross_segment_scan_limit_exceeded";
+
+        // No detector: nothing is scanned across fields, nothing to report.
+        for config in ["", "input = { injection = \"block\" }"] {
+            let report = guard(config)
+                .inspect_request(&mut body.clone(), &imds)
+                .await
+                .unwrap_or_else(|e| panic!("{config}: {}", e.reason));
+            assert!(report.findings.is_empty(), "{:?}", report.findings);
+        }
+        // Detectors that only detect: recorded, and passed.
+        let detect = r#"input = { pii = "detect", secrets = "detect", injection = "block" }"#;
+        let mut sent = body.clone();
+        let report = guard(detect)
+            .inspect_request(&mut sent, &imds)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(report.findings, [format!("detect:{limit}")]);
+        assert_eq!(sent, body);
+        // A detector that redacts or blocks: refused.
+        for config in [
+            "input = { secrets = \"block\" }",
+            r#"input = { pii = "redact", secrets = "detect" }"#,
+        ] {
+            let refused = guard(config)
+                .inspect_request(&mut body.clone(), &imds)
+                .await
+                .expect_err(config);
+            assert_eq!(refused.status, 400, "{config}");
+            assert_eq!(refused.reason, format!("{limit} in the prompt"), "{config}");
+            assert_eq!(refused.report.findings, [format!("block:{limit}")]);
+        }
+    }
+
+    #[test]
+    fn overlapping_findings_resolve_as_a_search_of_the_kept_ones_would() {
+        let mode = ["block", "redact", "detect"];
+        let patterns: String = ["aba", "ba+", "bb", "a{3}", "ab*a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(i, regex)| {
+                format!(
+                    "[[patterns]]\nname = \"p{i}\"\nregex = \"{regex}\"\nmode = \"{}\"\n",
+                    mode[i % 3]
+                )
+            })
+            .collect();
+        let g = guard(&patterns);
+        let rank = |m: Mode| match m {
+            Mode::Block => 3,
+            Mode::Redact => 2,
+            Mode::Detect => 1,
+            Mode::Off => 0,
+        };
+        let mut state = 7u64;
+        for round in 0..2000 {
+            let text: String = (0..round % 48)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    if state >> 62 == 0 { 'b' } else { 'a' }
+                })
+                .collect();
+            let mut all: Vec<(Finding, Mode)> = g
+                .input
+                .detectors
+                .iter()
+                .flat_map(|(d, m)| {
+                    let found = detectors::scan(std::slice::from_ref(d), &text);
+                    found.into_iter().map(|f| (f, *m))
+                })
+                .collect();
+            all.sort_by_key(|(f, m)| {
+                (
+                    usize::MAX - rank(*m),
+                    usize::MAX - (f.end - f.start),
+                    f.start,
+                )
+            });
+            let mut kept: Vec<(Finding, Mode)> = Vec::new();
+            for (f, m) in all {
+                if !kept.iter().any(|(g, _)| f.start < g.end && g.start < f.end) {
+                    kept.push((f, m));
+                }
+            }
+            kept.sort_by_key(|(f, _)| f.start);
+            let spans = |v: &[(Finding, Mode)]| {
+                v.iter()
+                    .map(|(f, m)| (f.start, f.end, *m))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(spans(&g.input.scan(&text)), spans(&kept), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn findings_across_parts_are_all_redacted() {
+        let g = guard(r#"input = { pii = "redact" }"#);
+        let imds = wafi_http::client::Client::new();
+        let mut body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "a@x.com, b@y.com and car"},
+            {"type": "text", "text": "ol@z.com, then d@w.com"}
+        ]}]});
+        g.inspect_request(&mut body, &imds).await.unwrap();
+        let parts = &body["messages"][0]["content"];
+        assert_eq!(
+            parts[0]["text"],
+            "[REDACTED:email], [REDACTED:email] and [REDACTED:email]"
+        );
+        assert_eq!(parts[1]["text"], ", then [REDACTED:email]");
     }
 
     #[tokio::test]

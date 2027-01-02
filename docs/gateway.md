@@ -3879,6 +3879,12 @@ passwords; plus your own `llm.patterns`. Blocked prompts get
 withheld with `finish_reason: "content_filter"`, as Azure OpenAI does.
 Streams are filtered in flight.
 
+Secrets split across messages and fields are looked for within a fixed budget,
+which a conversation of some tens of short messages can use up. Where a
+personal-data or credential check redacts or blocks, such a request is refused
+(`cross_segment_scan_limit_exceeded`); where they only detect, it passes and the
+finding is recorded.
+
 What is inspected:
 
 * **Input:** every message's text (strings and text parts), the

@@ -208,6 +208,8 @@ pub struct StreamFilter {
     /// Set when a cross-bucket finding fired during the current chunk/flush so
     /// all earlier buckets in that chunk are wiped before emission.
     cross_bucket_blocked: bool,
+    /// Whether the scans across fields have reached a limit.
+    cross: CrossAllowance,
 }
 
 impl StreamFilter {
@@ -231,6 +233,7 @@ impl StreamFilter {
             finished_choices: std::collections::BTreeSet::new(),
             flushed: false,
             cross_bucket_blocked: false,
+            cross: CrossAllowance::stream(),
         }
     }
 
@@ -366,7 +369,10 @@ impl StreamFilter {
                 segs.push((pk.clone(), val.as_str()));
             }
             if segs.len() >= 2 {
-                for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+                let mut cross = self.cross;
+                let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+                self.cross = cross;
+                for (f, mode) in hits {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             self.report.add(Mode::Block, &f.kind);
@@ -597,7 +603,10 @@ impl StreamFilter {
                 segs.push((key.clone(), decoded_text.as_str()));
             }
             if segs.len() >= 2 {
-                for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+                let mut cross = self.cross;
+                let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+                self.cross = cross;
+                for (f, mode) in hits {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             self.stopped = true;
@@ -790,7 +799,10 @@ impl StreamFilter {
         if segs.len() < 2 {
             return true;
         }
-        for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+        let mut cross = self.cross;
+        let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+        self.cross = cross;
+        for (f, mode) in hits {
             match mode {
                 Mode::Block | Mode::Redact => {
                     self.stopped = true;
@@ -832,7 +844,10 @@ impl StreamFilter {
         for (pk, val) in &owned_pending {
             segs.push((pk.clone(), val.as_str()));
         }
-        for (f, mode) in scan_cross_segment_spans(&self.guard.output, &segs) {
+        let mut cross = self.cross;
+        let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
+        self.cross = cross;
+        for (f, mode) in hits {
             match mode {
                 Mode::Block | Mode::Redact => {
                     self.stopped = true;

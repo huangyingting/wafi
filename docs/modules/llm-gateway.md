@@ -611,9 +611,12 @@ Limitations:
   would not help: on an 8-vCPU Xeon 8370C with the default two threads, 2,000
   words cost 6-11 CPU-seconds (3-6 s of wall time), 8,000 words 30-45 (16-23 s)
   and 32,000 words 115 (59 s), against a `timeout_ms` of 3 s.
-- The scan for secrets split across fields has a fixed budget, which a request
-  of about a hundred messages or more can exceed. Such a request is refused
-  (`cross_segment_scan_limit_exceeded`), whatever the checks' modes.
+- The scan for secrets split across fields tries combinations of them within a
+  fixed budget, which short texts reach soon: 17 messages of 40 bytes, 91 of
+  1,000. Where a personal-data or credential check (or a pattern) redacts or
+  blocks, such a request is refused (`cross_segment_scan_limit_exceeded`);
+  where all of them only detect, it passes with the finding recorded; with none
+  nothing is scanned.
 - A circuit stays open for a fixed time; it does not half-open with a trial
   request.
 - The cache is per process and does not notice a backend change behind a model

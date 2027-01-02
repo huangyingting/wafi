@@ -3,7 +3,7 @@
 use wafi_common::json::Value;
 
 use super::content_safety;
-use super::cross_scan::scan_cross_segment_spans;
+use super::cross_scan::{CrossAllowance, scan_cross_segment_spans};
 use super::detectors::{self, Finding};
 use super::encoded;
 use super::injection_model::{self, Verdict};
@@ -169,8 +169,16 @@ impl LlmGuard {
                         local_edits.push((ls, le, replacement));
                     }
                 }
-                for (ls, le, repl) in local_edits.into_iter().rev() {
-                    part.replace_range(ls..le, &repl);
+                if !local_edits.is_empty() {
+                    let mut out = String::with_capacity(part.len());
+                    let mut at = 0;
+                    for (ls, le, repl) in local_edits {
+                        out.push_str(&part[at..ls]);
+                        out.push_str(&repl);
+                        at = le;
+                    }
+                    out.push_str(&part[at..]);
+                    **part = out;
                 }
             }
         }
@@ -344,6 +352,7 @@ impl LlmGuard {
     /// numbers, parsed tool arguments, or messages cannot evade `self.input`.
     fn scan_input_cross_segments(
         &self,
+        cross: &mut CrossAllowance,
         segs: &[String],
         report: &mut Report,
         blocked: &mut Option<String>,
@@ -357,7 +366,7 @@ impl LlmGuard {
             .zip(segs.iter())
             .map(|(k, s)| (k, s.as_str()))
             .collect();
-        for (f, mode) in scan_cross_segment_spans(&self.input, &seg_refs) {
+        for (f, mode) in scan_cross_segment_spans(&self.input, &seg_refs, cross) {
             match mode {
                 Mode::Block | Mode::Redact => {
                     report.add(Mode::Block, &f.kind);
@@ -470,6 +479,7 @@ impl LlmGuard {
         }
 
         let mut blocked: Option<String> = None;
+        let mut cross = CrossAllowance::request();
         let mut user_texts: Vec<String> = Vec::new();
         let mut documents: Vec<String> = Vec::new();
         let mut all_transcript: Vec<String> = Vec::new();
@@ -541,6 +551,7 @@ impl LlmGuard {
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
                                 self.scan_input_cross_segments(
+                                    &mut cross,
                                     &collected,
                                     &mut report,
                                     &mut blocked,
@@ -568,6 +579,7 @@ impl LlmGuard {
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
                                 self.scan_input_cross_segments(
+                                    &mut cross,
                                     &collected,
                                     &mut report,
                                     &mut blocked,
@@ -595,6 +607,7 @@ impl LlmGuard {
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&combined, &mut report, &mut blocked);
                                     self.scan_input_cross_segments(
+                                        &mut cross,
                                         &collected,
                                         &mut report,
                                         &mut blocked,
@@ -753,6 +766,7 @@ impl LlmGuard {
                             }
                             if msg_cross_segments.len() > 1 {
                                 self.scan_input_cross_segments(
+                                    &mut cross,
                                     &msg_cross_segments,
                                     &mut report,
                                     &mut blocked,
@@ -842,6 +856,7 @@ impl LlmGuard {
                                 if non_string_collected.len() > 1 {
                                     self.scan_readonly_text(&extra, &mut report, &mut blocked);
                                     self.scan_input_cross_segments(
+                                        &mut cross,
                                         &non_string_collected,
                                         &mut report,
                                         &mut blocked,
@@ -868,6 +883,7 @@ impl LlmGuard {
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&combined, &mut report, &mut blocked);
                                 self.scan_input_cross_segments(
+                                    &mut cross,
                                     &collected,
                                     &mut report,
                                     &mut blocked,
@@ -904,6 +920,7 @@ impl LlmGuard {
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                     self.scan_input_cross_segments(
+                                        &mut cross,
                                         &collected,
                                         &mut report,
                                         &mut blocked,
@@ -932,6 +949,7 @@ impl LlmGuard {
                                     if collected.len() > 1 {
                                         self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                         self.scan_input_cross_segments(
+                                            &mut cross,
                                             &collected,
                                             &mut report,
                                             &mut blocked,
@@ -957,6 +975,7 @@ impl LlmGuard {
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                     self.scan_input_cross_segments(
+                                        &mut cross,
                                         &collected,
                                         &mut report,
                                         &mut blocked,
@@ -1043,6 +1062,7 @@ impl LlmGuard {
                                     if collected.len() > 1 {
                                         self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                         self.scan_input_cross_segments(
+                                            &mut cross,
                                             &collected,
                                             &mut report,
                                             &mut blocked,
@@ -1068,6 +1088,7 @@ impl LlmGuard {
                                 if collected.len() > 1 {
                                     self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                     self.scan_input_cross_segments(
+                                        &mut cross,
                                         &collected,
                                         &mut report,
                                         &mut blocked,
@@ -1102,6 +1123,7 @@ impl LlmGuard {
                             if collected.len() > 1 {
                                 self.scan_readonly_text(&joined, &mut report, &mut blocked);
                                 self.scan_input_cross_segments(
+                                    &mut cross,
                                     &collected,
                                     &mut report,
                                     &mut blocked,
@@ -1188,7 +1210,12 @@ impl LlmGuard {
                 new_all = true;
             }
             if blocked.is_none() && all_cross_segments.len() > 1 {
-                self.scan_input_cross_segments(&all_cross_segments, &mut report, &mut blocked);
+                self.scan_input_cross_segments(
+                    &mut cross,
+                    &all_cross_segments,
+                    &mut report,
+                    &mut blocked,
+                );
             }
         }
         let mut combined_docs = (documents.len() > 1).then(|| Join::new(&documents, "\n\n"));

@@ -3,7 +3,7 @@
 use wafi_common::json::Value;
 
 use super::content_safety;
-use super::cross_scan::{scan_cross_segment_spans, tool_arg_cross_segments};
+use super::cross_scan::{CrossAllowance, scan_cross_segment_spans, tool_arg_cross_segments};
 use super::detectors::{self, Finding};
 use super::schema::*;
 use super::{
@@ -600,6 +600,7 @@ impl LlmGuard {
         imds: &wafi_http::client::Client,
     ) -> Report {
         let mut report = Report::default();
+        let mut cross = CrossAllowance::request();
         drop_top_level_logprobs(json);
         let check_harm = self
             .content_safety
@@ -759,7 +760,7 @@ impl LlmGuard {
                     .iter()
                     .map(|(id, s)| (*id, s.as_str()))
                     .collect();
-                for (f, mode) in scan_cross_segment_spans(&self.output, &seg_refs) {
+                for (f, mode) in scan_cross_segment_spans(&self.output, &seg_refs, &mut cross) {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             report.add(Mode::Block, &f.kind);
@@ -876,7 +877,7 @@ impl LlmGuard {
                 .chain(top_extra_segments.iter())
                 .map(|(id, s)| (*id, s.as_str()))
                 .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.output, &top_refs) {
+            for (f, mode) in scan_cross_segment_spans(&self.output, &top_refs, &mut cross) {
                 match mode {
                     Mode::Block | Mode::Redact => {
                         report.add(Mode::Block, &f.kind);
@@ -907,7 +908,7 @@ impl LlmGuard {
                 .iter()
                 .map(|(id, s)| (*id, s.as_str()))
                 .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.output, &resp_refs) {
+            for (f, mode) in scan_cross_segment_spans(&self.output, &resp_refs, &mut cross) {
                 match mode {
                     Mode::Block | Mode::Redact => {
                         report.add(Mode::Block, &f.kind);
